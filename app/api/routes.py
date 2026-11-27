@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -857,6 +858,186 @@ async def strategies_create(request: Request):
     return _instance_to_strategy_view(row)
 
 
+# ---------------------------------------------------------------- agent twins
+_AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
+
+
+def _serialize_agent(agent: Dict[str, Any], lake) -> Dict[str, Any]:
+    """Merge a stored persona with its live instances + ledger facts."""
+    instances = []
+    total_r = 0.0
+    closed = 0
+    for iid in lake.agent_instances(agent["id"]):
+        inst = lake.get_instance(iid)
+        trades = lake.trades_for(iid) if hasattr(lake, "trades_for") else []
+        r_vals = [t.get("r_multiple") for t in trades if isinstance(t.get("r_multiple"), (int, float))]
+        total_r += sum(r_vals)
+        closed += len(trades)
+        instances.append(
+            {
+                "id": iid,
+                "status": (inst or {}).get("status"),
+                "pair": (inst or {}).get("symbol"),
+                "interval": (inst or {}).get("interval_min"),
+                "trades": len(trades),
+            }
+        )
+    out = dict(agent)
+    out["instances"] = instances
+    out["realizedR"] = round(total_r, 4) if closed else None
+    out["closedTrades"] = closed
+    out["live"] = any(i["status"] in ("active", "paused") for i in instances)
+    return out
+
+
+@router.get("/api/agents")
+def agents_list(request: Request, includeArchived: int = 0):
+    app = _app(request)
+    return [_serialize_agent(a, app.lake) for a in app.lake.list_agents(include_archived=bool(includeArchived))]
+
+
+@router.get("/api/agents/{agent_id}")
+def agents_get(request: Request, agent_id: str):
+    app = _app(request)
+    agent = app.lake.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="agent not found")
+    return _serialize_agent(agent, app.lake)
+
+
+@router.post("/api/agents/extract")
+def agents_extract(request: Request, repo: str):
+    """Inspect a public GitHub repo and return a REAL, evidence-backed strategy profile.
+
+    Nothing is invented: every mechanism carries a file path + line, and anything
+    not found is listed in `gaps`. The profile is NOT persisted here.
+    """
+    from app.agents.extract import extract_from_github
+
+    try:
+        extraction = extract_from_github(repo)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:  # noqa: BLE001 - surface provider/network failure honestly
+        raise HTTPException(status_code=424, detail=f"could not inspect {repo}: {str(exc)[:200]}")
+    payload = extraction.as_dict()
+    payload["suggestedPersona"] = {
+        "strategyType": extraction.strategy_type,
+        "strategyParams": extraction.params,
+        "name": extraction.source_ref.split("/")[-1].replace("-", " ").title() or "Twin",
+        "sourceRef": extraction.source_ref,
+    }
+    return payload
+
+
+@router.post("/api/agents")
+async def agents_create(request: Request):
+    app = _app(request)
+    body = await request.json()
+
+    agent_id = (body.get("id") or "").strip().lower()
+    if not _AGENT_ID_RE.match(agent_id):
+        raise HTTPException(status_code=422, detail="id must be 2-41 chars: a-z, 0-9, _ or -")
+
+    strategy_type = body.get("strategyType") or "EMA_TREND_RSI"
+    if strategy_type not in REGISTRY:
+        raise HTTPException(status_code=422, detail=f"unknown strategyType '{strategy_type}'. Known: {sorted(REGISTRY)}")
+
+    # params are clamped by the real strategy's declared gene space
+    strategy = get_strategy(strategy_type)
+    params = strategy.clamp_genes(body.get("strategyParams") or {})
+
+    extraction = body.get("extraction") or {}
+    stored = app.lake.upsert_agent(
+        {
+            "id": agent_id,
+            "name": body.get("name") or agent_id,
+            "title": body.get("title") or "",
+            "strategy_type": strategy_type,
+            "strategy_params": params,
+            "avatar_label": (body.get("avatarLabel") or agent_id[:2]).upper()[:3],
+            "color": body.get("color") or "#38bdf8",
+            "symbol": body.get("symbol") or "",
+            "backstory": body.get("backstory") or "",
+            "voice": body.get("voice") or "",
+            "personality": body.get("personality") or {},
+            "source_kind": body.get("sourceKind") or "manual",
+            "source_ref": body.get("sourceRef") or "",
+            "source_commit": body.get("sourceCommit") or "",
+            "extraction": extraction,
+        }
+    )
+    return _serialize_agent(stored, app.lake)
+
+
+@router.put("/api/agents/{agent_id}")
+async def agents_update(request: Request, agent_id: str):
+    """Edit persona fields only. Strategy logic is immutable at runtime; changing it
+    means deploying a new agent_id (twin provenance must stay reproducible)."""
+    app = _app(request)
+    existing = app.lake.get_agent(agent_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="agent not found")
+    body = await request.json()
+
+    mutable = ("name", "title", "avatarLabel", "color", "symbol", "backstory", "voice", "personality")
+    merged = dict(existing)
+    if "avatarLabel" in body:
+        body["avatar_label"] = (body.pop("avatarLabel") or existing["avatar_label"]).upper()[:3]
+    for key in mutable:
+        if key in body and body[key] is not None:
+            if key == "personality":
+                merged["personality"] = {**(existing.get("personality") or {}), **(body[key] or {})}
+            else:
+                merged[key] = body[key]
+
+    rejected = [k for k in ("strategyType", "strategyParams", "sourceRef", "sourceCommit") if k in body and body[k] not in (None, "")]
+    stored = app.lake.upsert_agent(merged)
+    out = _serialize_agent(stored, app.lake)
+    if rejected:
+        out["ignoredFields"] = {"fields": rejected, "reason": "twin logic/provenance is immutable; deploy a new agent_id"}
+    return out
+
+
+@router.post("/api/agents/{agent_id}/deploy")
+async def agents_deploy(request: Request, agent_id: str):
+    """Instantiate the twin as a REAL strategy instance so it competes in the Arena."""
+    app = _app(request)
+    agent = app.lake.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="agent not found")
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - body is optional
+        body = {}
+
+    symbol = body.get("assetPair") or body.get("pair") or "BTC/USD"
+    interval = int(body.get("interval") or app.settings.default_interval)
+    row = app.engine.start_instance(
+        strategy_type=agent["strategy_type"],
+        name=agent["name"],
+        symbol=symbol,
+        interval_min=interval,
+        params=agent["strategy_params"],
+        mode="paper",
+    )
+    app.lake.link_agent_instance(agent_id, row["id"])
+    return {"success": True, "instance": _instance_to_strategy_view(row), "agent": _serialize_agent(app.lake.get_agent(agent_id), app.lake)}
+
+
+@router.delete("/api/agents/{agent_id}")
+def agents_archive(request: Request, agent_id: str):
+    app = _app(request)
+    agent = app.lake.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="agent not found")
+    for iid in app.lake.agent_instances(agent_id):
+        app.engine.stop_instance(iid, "AGENT_ARCHIVED")
+    app.lake.archive_agent(agent_id)
+    return {"success": True, "id": agent_id}
+
+
 @router.put("/api/strategies/{sid}")
 async def strategies_update(request: Request, sid: str):
     app = _app(request)
@@ -1077,10 +1258,15 @@ def backtest_ohlc(request: Request, pair: str = "BTC/USD", interval: int = 5, co
     app = _app(request)
     candles, source = app.candle_cache(pair, interval, limit=count)
     if not candles:
-        raise HTTPException(status_code=424, detail=f"no candles for {pair}/{interval}m — Kraken REST unreachable and lake empty")
+        tried = ", ".join(f"{t['provider']}:{t['status']}" for t in (app.last_candle_trace or [])) or "no providers configured"
+        raise HTTPException(
+            status_code=424,
+            detail=f"no candles for {pair}/{interval}m — every live provider is unreachable and the lake is empty ({tried})",
+        )
     return {
         "pair": pair,
         "interval": interval,
+        "providerTrace": app.last_candle_trace or [],
         "total": len(candles),
         "candles": [
             {"time": c["time"], "open": c["open"], "high": c["high"], "low": c["low"], "close": c["close"], "volume": c["volume"], "timestamp": datetime.fromtimestamp(c["time"], tz=timezone.utc).isoformat()}
@@ -1436,7 +1622,7 @@ async def quant_sentiment(request: Request, symbol: Optional[str] = None):
     # UI aliases
     res["sentiment_score"] = res.get("score")
     res["label"] = (res.get("sentiment") or "UNAVAILABLE").upper()
-    res["confidence"] = round(0.4 + 0.2 * (len(funding) > 0) + 0.2 * (momentum is not None) + 0.2 * (spread is not None), 2)
+    res["confidence"] = round(0.4 + 0.2 * bool(funding) + 0.2 * (momentum is not None) + 0.2 * (spread is not None), 2)
     res["note"] = "score is computed from real funding rates + 24h momentum + spread; no NLP/news model is deployed"
     return res
 
@@ -1862,6 +2048,67 @@ def lake_seed(request: Request):
     return lake_sync(request)
 
 
+@router.post("/api/lake/import")
+async def lake_import(request: Request):
+    """Persist captured provider OHLC rows into the lake (no fabrication).
+
+    Body: {pair, interval, candles:[{time,open,high,low,close,volume}]}
+    or a raw Kraken envelope: {result:{<PAIR>:[[t,o,h,l,c,vwap,vol,count]]}}.
+    Only structurally valid rows are written; the response reports counts.
+    """
+    app = _app(request)
+    body = await request.json()
+    pair = body.get("pair") or "BTC/USD"
+    interval = int(body.get("interval") or app.settings.default_interval)
+
+    rows = body.get("candles")
+    if rows is None and isinstance(body.get("result"), dict):
+        for key, value in body["result"].items():
+            if key != "last" and isinstance(value, list) and value:
+                rows = [
+                    {"time": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": r[6] if len(r) > 6 else 0}
+                    for r in value
+                ]
+                break
+    if not isinstance(rows, list) or not rows:
+        raise HTTPException(status_code=422, detail="provide candles[] or a Kraken result envelope")
+
+    clean = []
+    for r in rows:
+        try:
+            t = int(r["time"])
+            o, h, l, c = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (h >= l > 0 and o > 0 and c > 0):
+            continue
+        clean.append({"time": t, "open": o, "high": h, "low": l, "close": c, "volume": float(r.get("volume") or 0.0)})
+    if not clean:
+        raise HTTPException(status_code=422, detail="no structurally valid candle rows in payload")
+
+    removed = 0
+    if body.get("replace"):
+        # Importing a captured segment: drop stale rows for this pair/interval so the
+        # series is not spliced with disjoint older segments (which would render as
+        # fake gaps). Only this pair/interval is touched.
+        with app.lake._lock:
+            removed = app.lake._conn.execute(
+                "DELETE FROM candles WHERE symbol=? AND interval_min=?", [pair, interval]
+            ).fetchone()[0]
+
+    written = app.lake.upsert_candles(pair, interval, clean)
+    return {
+        "success": True,
+        "pair": pair,
+        "interval": interval,
+        "received": len(rows),
+        "removed": removed,
+        "written": written,
+        "firstBar": min(r["time"] for r in clean),
+        "lastBar": max(r["time"] for r in clean),
+    }
+
+
 @router.post("/api/lake/compact")
 def lake_compact(request: Request):
     app = _app(request)
@@ -2012,13 +2259,24 @@ async def run_control(request: Request):
     app = _app(request)
     body = await request.json()
     action = body.get("action") or ("start" if body.get("run") else "stop")
+    instance_id = body.get("id")
     if action in ("start", "resume"):
-        row = app.lake.get_instance(body.get("id") or "") if body.get("id") else None
+        row = app.lake.get_instance(instance_id) if instance_id else None
         if row:
-            return {"success": True, "result": app.engine.toggle_instance(row["id"])}
+            return {"success": True, "result": app.engine.resume_instance(row["id"])}
         raise HTTPException(status_code=422, detail="provide an instance id to start")
-    app.engine.cancel_all()
-    return {"success": True, "result": "all stopped"}
+    if action in ("stop", "pause"):
+        if instance_id:
+            row = app.lake.get_instance(instance_id)
+            if not row:
+                raise HTTPException(status_code=404, detail="instance not found")
+            return {"success": True, "result": app.engine.pause_instance(row["id"])}
+        app.engine.cancel_all()
+        return {"success": True, "result": "all stopped"}
+    if action in ("stop-all", "cancel-all"):
+        app.engine.cancel_all()
+        return {"success": True, "result": "all stopped"}
+    raise HTTPException(status_code=422, detail=f"unknown action: {action}")
 
 
 @router.post("/api/emergency/cancel-all")

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# =========================================================
+# Projekt:Alpha — offline OHLC importer
+#
+# Persists REAL provider OHLC rows into the DuckDB lake from a
+# captured API response or a CSV file. Useful when the host
+# running Alpha cannot reach market-data APIs (the multi-source
+# cascade in app/data/routing.py will report OFFLINE there) but
+# a captured response is available.
+#
+# This tool never invents data. It writes only rows present in
+# the input and reports exactly how many it wrote.
+#
+# Usage:
+#   ./bin/import-ohlc --pair BTC/USD --interval 60 --file ohlc.json
+#   ./bin/import-ohlc --pair ETH/USD --interval 60 --file eth.csv
+#   curl -s ".../OHLC?pair=XBTUSD&interval=60" | ./bin/import-ohlc --pair BTC/USD --interval 60 --stdin
+#
+# Accepted inputs:
+#   1. Kraken envelope: {"error":[],"result":{"XXBTZUSD":[[t,o,h,l,c,vwap,vol,count]],"last":...}}
+#   2. Pionex payload:  {"data":{"klines":[{"time":...,"open":...}]}}
+#   3. Bare array / CSV with header: time,open,high,low,close,volume
+#
+# Env:
+#   ALPHA_DATA_DIR  data directory holding lake.duckdb (default: ./data)
+# =========================================================
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+VENV_PY=".venv/bin/python"
+if [ ! -x "$VENV_PY" ]; then
+  echo "Missing .venv — create it with: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt" >&2
+  exit 1
+fi
+
+exec "$VENV_PY" -m app.tools.import_ohlc "$@"

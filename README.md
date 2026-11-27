@@ -73,8 +73,9 @@ docker compose up --build
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest tests/ -q      # 80+ tests, all deterministic
+.venv/bin/python -m pytest tests/ -q      # 108 tests, all deterministic
 npx tsc --noEmit                          # frontend type check
+bin/forge-smoke                           # Agent Forge end-to-end (needs API + dev server)
 ```
 
 Test notes:
@@ -110,6 +111,145 @@ cd mcp-server && npm run inspect
 
 See [`mcp-server/README.md`](mcp-server/README.md) for full details and Claude Desktop configuration.
 
+## Battle Arena overlay
+
+The default view is the **Battle Arena**: a broadcast-style overlay that maps
+the six-bot trading-battle layout onto real Alpha telemetry. Every registered
+strategy instance is one **agent** — there are no pre-seeded or fake bots.
+
+- **Leaderboard** ranks agents by realized R from closed DuckDB ledger trades
+  (with USD P&L, win rate and M8 state). Click an agent to inspect it.
+- **Chart** draws authentic Kraken OHLC candles (SSE-updated) with the selected
+  agent's real stop / target / entry levels and floating R derived from the
+  open paper position's initial risk.
+- **Live Intelligence** shows the real regime classifier, Hurst DFA, funding
+  sentiment, RSI/ATR computed from the same candles, open positions and the
+  24h ticker range.
+- **Academy** explains the selected agent's actual registry rules and replays
+  its latest real fill; **Ask any bot** runs Alpha's deterministic parameter
+  sensitivity copilot against that agent's genome (no LLM fiction).
+- **Recent trades** and the header stats come from the real paper/live queues.
+
+Use the `ALPHA VIEWS` selector in the overlay footer (or the Battle Arena tab
+on the classic header views) to reach the original Alpha panels. If a feed is
+unavailable the overlay shows `—` / an explicit offline state instead of
+inventing values.
+
+## Agent Forge & Agent Twins
+
+The overlay has an **Agent Forge** (button in the broadcast banner, and
+*Recruit a twin* under the leaderboard) for creating Battle Arena agents — by
+hand, or as a **Twin** of an inspected source.
+
+A twin is a **persona layer over one of the three real registry strategies**
+(`EMA_TREND_RSI`, `MEAN_REVERSION_ZSCORE`, `DONCHIAN_BREAKOUT`). It is not
+generated code and not a parallel strategy system: deploying a twin starts a
+real strategy instance, and every number on the leaderboard still comes from
+the DuckDB ledger.
+
+### What "copying the logic" means here
+
+`POST /api/agents/extract?repo=owner/repo` walks the repository (GitHub
+contents API, ≤60 candidate files, ≤120 KB each) and extracts:
+
+- **indicators** — `atr`, `ema`, `sma`, `rsi`, `stochastic`, `vwap`, `zscore`, …
+- **mechanisms** — `stop_loss`, `take_profit`, `trailing_stop`, `position_sizing`,
+  `drawdown`, `breakout`, `mean_reversion`, `validation`, …
+- **numeric defaults** — e.g. `atr_stop_mult: 1.6`
+- **strategy match** — a scored match against the three registry strategies
+
+Every mechanism carries a **file + line + excerpt** locator. Anything the
+extractor cannot find is returned in **`gaps`** and rendered as a gap in the UI —
+it is never invented. A repository with no trading vocabulary (e.g.
+`octocat/Hello-World`) returns a profile with zero evidence, a `notes` line
+saying the logic is unverified, and an `unverified fallback` badge instead of a
+"matched" badge.
+
+The honest limitation: the twin maps discovered *vocabulary* onto a registry
+strategy. Two different sources can therefore collapse onto the same
+`strategyType` with different parameters. The response includes
+`strategyMatchScore` and `notes` so this is visible rather than overstated.
+
+### Lifecycle
+
+| Step | Endpoint | Notes |
+| --- | --- | --- |
+| Inspect | `POST /api/agents/extract?repo=` | ~5–15 s; read-only, stores nothing |
+| Create | `POST /api/agents` | persona + logic + provenance, persisted in DuckDB |
+| Edit | `PUT /api/agents/{id}` | persona fields only |
+| Deploy | `POST /api/agents/{id}/deploy` | `{pair, interval}` → starts a real instance |
+| Archive | `DELETE /api/agents/{id}` | stops its instances with `AGENT_ARCHIVED` |
+
+**Twin logic and provenance are immutable.** A `PUT` that tries to change
+`strategyType` / `strategyParams` / `sourceRef` / `sourceCommit` is rejected with
+`ignoredFields` explaining that changing logic requires a new `agent_id`. This
+keeps every twin reproducible against the commit it was read from.
+
+### Persona vs. numbers
+
+Persona (name, avatar label, colour, glyph, backstory, voice, personality
+sliders) is editable and presentation-only — it styles narration in the
+Academy panel and never touches risk. Roster joins happen on exact instance ids,
+so a persona can never smear its name/colour onto an unrelated strategy.
+
+### Verifying it live
+
+```bash
+.venv/bin/python -m pytest tests/test_agent_twins.py -q   # extractor + API contract
+bin/forge-smoke                                          # real UI against the real backend
+```
+
+`bin/forge-smoke` mounts `src/components/arena/AgentForge.tsx` in jsdom, points
+`fetch` at the running Vite dev server (which proxies `/api`), and drives the
+whole flow — inspect `Finnlayy/Architect`, check that evidence/gaps render,
+create an agent, deploy it, assert the persona joins onto the correct
+leaderboard instance and that unrelated agents are untouched, verify the
+immutability guard, then archive and stop the smoke instance. It needs the API
+on `:8000`, `npm run dev` on `:3000`, and `npm install --no-save jsdom`.
+
+**Not implemented yet:** YouTube ingest (GitHub only). A future streaming deck /
+prop-firm validation layer is not built; see *Battle Arena overlay*.
+
+## Multi-source market data
+
+Candle acquisition walks a provider cascade (ported from **The Architect**,
+`src/server/terminalEngine.ts`) instead of depending on a single venue:
+
+```
+KRAKEN → MEXC → PIONEX → BINANCE
+```
+
+`app/data/routing.py` tries each provider in order and stops at the first one
+that returns real bars, caching the result in the DuckDB lake. `GET
+/api/backtest/ohlc` returns a `providerTrace` array listing every attempt with
+its status, latency and reason, so the UI can show *which* source served the
+chart and why the others did not.
+
+> **Divergence from The Architect (intentional).** Architect's
+> `buildCalibratedProviderCandles()` fills a failed provider slot with a seeded
+> statistical price series anchored to one live ticker and reports it as
+> `SUCCESS`. Alpha does **not** port that behaviour: a provider that cannot
+> serve real bars is reported as `OFFLINE` / `EMPTY` and contributes nothing.
+> Seeded series are reserved for backtest/simulation surfaces, never for the
+> live chart or an agent's P&L.
+
+### Importing captured candles
+
+When the backend host cannot reach market-data APIs (restricted egress,
+sandboxed CI, air-gapped review), real bars can be imported from a captured
+provider response:
+
+```bash
+./bin/import-ohlc --pair BTC/USD --interval 60 --file ohlc.json
+curl -s ".../OHLC?pair=XBTUSD&interval=60" | ./bin/import-ohlc --pair BTC/USD --interval 60 --stdin
+```
+
+Or against a running server: `POST /api/lake/import` with
+`{pair, interval, replace, candles[]}` (a raw Kraken envelope also works).
+`replace: true` clears the existing pair/interval first so a captured segment
+is never spliced onto disjoint older rows — which would render as fake gaps.
+The importer writes only rows present in the input and reports exact counts.
+
 ## Execution model
 
 ```
@@ -144,7 +284,8 @@ app/
   strategies/           real strategy implementations + gene spaces
   execution/            M8 state, leverage, fees, churn guard, autopsy,
                         StorageUtils, QuantOrchestrator, TradingEngine
-  storage/              DuckDB lake (candles, trades, vault, state, events)
+  agents/               Agent Twin extraction (GitHub inspect → evidence + gaps)
+  storage/              DuckDB lake (candles, trades, vault, state, events, agents)
   crypto/               real WebAuthn (COSE, attestation, assertions)
   auth/                 HMAC session tokens
   api/                  routes (~50 endpoints the UI consumes) + app state
@@ -162,7 +303,9 @@ mcp-server/
 bin/
   run.sh                local runner (venv + uvicorn + vite + mcp)
   m8-ctl                control CLI (status/halt/resume/cancel-all/sync/logs)
+  forge-smoke           live Agent Forge end-to-end smoke (jsdom + real API)
 tests/                  pytest suite (deterministic)
+tests/ui/               jsdom UI smoke tests (run by bin/forge-smoke)
 src/                    React dashboard (all data from the real backend)
 ```
 

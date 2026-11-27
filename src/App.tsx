@@ -6,7 +6,7 @@ import {
   Code2, Sliders, ArrowRight, Radio, Activity, ExternalLink, ShieldCheck,
   TrendingUp, TrendingDown, DollarSign, BarChart3, History, Dna, Layers,
   Wallet, FileSpreadsheet, Database, Archive, ArchiveRestore, GitCommit, Calculator,
-  Coins, ArrowUpRight, Key, Bot
+  Coins, ArrowUpRight, Key, Bot, Trophy
 } from "lucide-react";
 
 import { TradingStrategy, MarketTicker, ExecutionLog, TradeOrder, RunnerMetrics, StrategyPnL, QueueMatrixData, formatTimeframe, KrakenDualCredentialsStatus } from "./types";
@@ -28,10 +28,11 @@ import { QuantitativeRegimePanel } from "./components/quant/QuantitativeRegimePa
 import { ExecutionRiskPanel } from "./components/quant/ExecutionRiskPanel";
 import { AcademyRegistryPanel } from "./components/quant/AcademyRegistryPanel";
 import { WorkerBotSwarmPanel } from "./components/quant/WorkerBotSwarmPanel";
+import ArenaOverlay from "./components/arena/ArenaOverlay";
 
 export default function App() {
-  // Page Navigation State: 'overview' | 'health' | 'regime' | 'execution' | 'academy' | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues' | 'ledgers' | 'datalake'
-  const [activePage, setActivePage] = useState<'overview' | 'health' | 'regime' | 'execution' | 'academy' | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues' | 'ledgers' | 'datalake'>('overview');
+  // Page Navigation State: 'arena' | 'overview' | 'health' | 'regime' | 'execution' | 'academy' | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues' | 'ledgers' | 'datalake'
+  const [activePage, setActivePage] = useState<'arena' | 'overview' | 'health' | 'regime' | 'execution' | 'academy' | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues' | 'ledgers' | 'datalake'>('arena');
 
   const [strategies, setStrategies] = useState<TradingStrategy[]>([]);
   const [selectedStrategy, setSelectedStrategy] = useState<TradingStrategy | null>(null);
@@ -370,7 +371,8 @@ export default function App() {
 
   return (
     <div id="application-container" className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col font-sans">
-      {/* 1. Global Navigation Header with Page Tabs */}
+      {/* 1. Global Navigation Header with Page Tabs (the Arena is a full-bleed broadcast overlay) */}
+      {activePage !== 'arena' && (
       <header className="bg-zinc-900 border-b border-zinc-800 px-6 py-3 flex items-center justify-between flex-wrap gap-4 select-none shrink-0 sticky top-0 z-30">
         <div className="flex items-center space-x-6">
           <div className="flex items-center space-x-3">
@@ -390,6 +392,22 @@ export default function App() {
 
           {/* Primary View Switcher Tabs */}
           <nav className="flex items-center bg-zinc-950 p-1 rounded-lg border border-zinc-800/80 shadow-inner flex-wrap gap-1">
+            <button
+              id="nav-tab-arena"
+              onClick={() => setActivePage('arena')}
+              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
+                (activePage as string) === 'arena'
+                  ? 'bg-rose-950/80 text-rose-200 shadow-sm border border-rose-700/70 font-bold'
+                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
+              }`}
+            >
+              <Trophy className="w-3.5 h-3.5 text-rose-400" />
+              <span>Battle Arena</span>
+              <span className="bg-rose-900/60 text-rose-300 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase">
+                LIVE
+              </span>
+            </button>
+
             <button
               id="nav-tab-overview"
               onClick={() => setActivePage('overview')}
@@ -679,11 +697,17 @@ export default function App() {
           </div>
         </div>
       </header>
+      )}
 
       {/* 2. Main Body Content Switcher with Animation */}
-      <main className="flex-1 overflow-y-auto p-5 sm:p-6">
+      <main className={`flex-1 overflow-y-auto ${activePage === 'arena' ? 'p-0' : 'p-5 sm:p-6'}`}>
         <AnimatePresence mode="wait">
-          {activePage === 'overview' ? (
+          {activePage === 'arena' ? (
+            <ArenaOverlay
+              onOpenOrchestrator={() => setActivePage('orchestrator')}
+              onNavigate={(page) => setActivePage(page as any)}
+            />
+          ) : activePage === 'overview' ? (
             /* ======================================================== */
             /* PAGE 1: OVERVIEW & TELEMETRY DASHBOARD                   */
             /* ======================================================== */

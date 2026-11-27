@@ -11,7 +11,8 @@ function asNumber(value: unknown, fallback = 0): number {
 }
 
 export function normalizeQueueStrategy(raw: Partial<StrategyQueueMatrix> & Record<string, unknown>): StrategyQueueMatrix {
-  const status = raw.status === "archived" || raw.status === "stopped" ? "inactive" : (raw.status || "inactive");
+  const rawStatus = String(raw.status ?? "inactive");
+  const status = rawStatus === "archived" || rawStatus === "stopped" ? "inactive" : rawStatus;
   return {
     strategyId: String(raw.strategyId || raw.id || ""),
     strategyName: String(raw.strategyName || raw.name || "Unnamed"),

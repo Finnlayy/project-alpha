@@ -65,6 +65,22 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS paper_accounts (
     mode VARCHAR PRIMARY KEY, balance_usd DOUBLE, updated_at BIGINT
 );
+-- Agent personas (the "soul" of a Battle Arena agent) -----------------------
+CREATE TABLE IF NOT EXISTS agents (
+    id VARCHAR PRIMARY KEY,
+    name VARCHAR, title VARCHAR, strategy_type VARCHAR,
+    strategy_params_json VARCHAR,
+    avatar_label VARCHAR, color VARCHAR, symbol VARCHAR,
+    backstory VARCHAR, voice VARCHAR, personality_json VARCHAR,
+    source_kind VARCHAR, source_ref VARCHAR, source_commit VARCHAR,
+    extraction_json VARCHAR,
+    created_at BIGINT, updated_at BIGINT, archived BOOLEAN
+);
+CREATE TABLE IF NOT EXISTS agent_instances (
+    agent_id VARCHAR, instance_id VARCHAR,
+    linked_at BIGINT,
+    PRIMARY KEY (agent_id, instance_id)
+);
 """
 
 
@@ -242,6 +258,93 @@ class DataLake:
         with self._lock:
             row = self._conn.execute("SELECT balance_usd FROM paper_accounts WHERE mode=?", [mode]).fetchone()
         return float(row[0]) if row else None
+
+    # ------------------------------------------------------------------ agents
+    _AGENT_COLS = (
+        "id", "name", "title", "strategy_type", "strategy_params_json",
+        "avatar_label", "color", "symbol", "backstory", "voice",
+        "personality_json", "source_kind", "source_ref", "source_commit",
+        "extraction_json", "created_at", "updated_at", "archived",
+    )
+
+    def _row_to_agent(self, row) -> Dict[str, Any]:
+        d = dict(zip(self._AGENT_COLS, row))
+        d["strategy_params"] = json.loads(d.pop("strategy_params_json") or "{}")
+        d["personality"] = json.loads(d.pop("personality_json") or "{}")
+        d["extraction"] = json.loads(d.pop("extraction_json") or "{}")
+        d["archived"] = bool(d.get("archived"))
+        return d
+
+    def upsert_agent(self, agent: Dict[str, Any]) -> Dict[str, Any]:
+        now = int(time.time() * 1000)
+        existing = self.get_agent(agent["id"]) or {}
+        vals = {
+            "id": agent["id"],
+            "name": agent.get("name", agent["id"]),
+            "title": agent.get("title", ""),
+            "strategy_type": agent.get("strategy_type", ""),
+            "strategy_params_json": json.dumps(agent.get("strategy_params", {})),
+            "avatar_label": agent.get("avatar_label", "AG"),
+            "color": agent.get("color", "#38bdf8"),
+            "symbol": agent.get("symbol", ""),
+            "backstory": agent.get("backstory", ""),
+            "voice": agent.get("voice", ""),
+            "personality_json": json.dumps(agent.get("personality", {})),
+            "source_kind": agent.get("source_kind", "manual"),
+            "source_ref": agent.get("source_ref", ""),
+            "source_commit": agent.get("source_commit", ""),
+            "extraction_json": json.dumps(agent.get("extraction", {})),
+            "created_at": existing.get("created_at") or agent.get("created_at") or now,
+            "updated_at": now,
+            "archived": bool(agent.get("archived", existing.get("archived", False))),
+        }
+        cols = list(vals.keys())
+        with self._lock:
+            self._conn.execute(
+                f"INSERT OR REPLACE INTO agents ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+                [vals[c] for c in cols],
+            )
+        return self.get_agent(agent["id"])
+
+    def get_agent(self, agent_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(f"SELECT {','.join(self._AGENT_COLS)} FROM agents WHERE id=?", [agent_id]).fetchone()
+        return self._row_to_agent(row) if row else None
+
+    def list_agents(self, include_archived: bool = False) -> List[Dict[str, Any]]:
+        q = f"SELECT {','.join(self._AGENT_COLS)} FROM agents"
+        if not include_archived:
+            q += " WHERE archived = FALSE"
+        with self._lock:
+            rows = self._conn.execute(q + " ORDER BY created_at ASC").fetchall()
+        return [self._row_to_agent(r) for r in rows]
+
+    def archive_agent(self, agent_id: str) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE agents SET archived=TRUE, updated_at=? WHERE id=?", [int(time.time() * 1000), agent_id])
+
+    def link_agent_instance(self, agent_id: str, instance_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO agent_instances VALUES (?,?,?)",
+                [agent_id, instance_id, int(time.time() * 1000)],
+            )
+
+    def agent_instances(self, agent_id: str) -> List[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT instance_id FROM agent_instances WHERE agent_id=? ORDER BY linked_at ASC", [agent_id]
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def agent_for_instance(self, instance_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {','.join('a.' + c for c in self._AGENT_COLS)} FROM agents a "
+                "JOIN agent_instances ai ON ai.agent_id = a.id WHERE ai.instance_id=?",
+                [instance_id],
+            ).fetchone()
+        return self._row_to_agent(row) if row else None
 
     # ------------------------------------------------------------------ summary
     def summary(self) -> Dict[str, Any]:

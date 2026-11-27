@@ -173,6 +173,33 @@ class TradingEngine:
         self._start_loop(rt)
         return self.lake.get_instance(instance_id)
 
+    def resume_instance(self, instance_id: str) -> Optional[Dict[str, Any]]:
+        """Idempotent resume: starting an already-active instance is a no-op."""
+        row = self.lake.get_instance(instance_id)
+        if not row:
+            return None
+        if row["status"] == "active":
+            with self._lock:
+                rt = self.instances.get(instance_id)
+            if rt and rt.loop_started:
+                return row
+            # status says active but no live loop (e.g. after a restart) -> start it
+            if rt:
+                self._start_loop(rt)
+                return self.lake.get_instance(instance_id)
+        return self.toggle_instance(instance_id)
+
+    def pause_instance(self, instance_id: str) -> Optional[Dict[str, Any]]:
+        """Idempotent pause: pausing an already-paused/stopped instance is a no-op."""
+        row = self.lake.get_instance(instance_id)
+        if not row:
+            return None
+        if row["status"] != "active":
+            return row
+        self.stop_instance(instance_id, "PAUSED_BY_USER")
+        self.lake.set_instance_status(instance_id, "paused", "PAUSED_BY_USER")
+        return self.lake.get_instance(instance_id)
+
     def cancel_all(self) -> Dict[str, Any]:
         stopped = []
         with self._lock:
@@ -613,6 +640,28 @@ class TradingEngine:
                 },
                 "entryPrice": rt.position["entry_price"] if rt.position else 0.0,
                 "currentPrice": rt.last_mark or 0.0,
+                # Live exposure for the battle-arena overlay: the real open
+                # paper position including its actual stop/target and initial
+                # risk, so R-multiples can be derived instead of invented.
+                "openPosition": (
+                    {
+                        "id": rt.position.get("id"),
+                        "side": rt.position.get("side"),
+                        "entryPrice": rt.position.get("entry_price"),
+                        "stopPrice": rt.position.get("stop_price"),
+                        "takeProfitPrice": rt.position.get("take_profit_price"),
+                        "amount": rt.position.get("amount"),
+                        "notionalUSD": rt.position.get("notional_usd"),
+                        "entryTime": rt.position.get("entry_time"),
+                        "riskUSD": (
+                            abs(rt.position["entry_price"] - rt.position["stop_price"]) * rt.position["amount"]
+                            if rt.position.get("stop_price") and rt.position.get("amount")
+                            else None
+                        ),
+                    }
+                    if rt.position
+                    else None
+                ),
                 "totalProfit": round(total, 2),
                 "realizedProfit": round(realized, 2),
                 "roi": round(roi, 2),

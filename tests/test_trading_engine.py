@@ -176,6 +176,15 @@ def test_worker_view_reflects_ledger(engine_env):
     workers = engine.worker_view()
     w = next(x for x in workers if x["id"] == iid)
     assert w["openTrades"] == (1 if engine.instances[iid].position else 0)
+    position = engine.instances[iid].position
+    if position:
+        assert w["openPosition"]["entryPrice"] == position["entry_price"]
+        assert w["openPosition"]["side"] == position["side"]
+        if position.get("stop_price"):
+            expected_risk = abs(position["entry_price"] - position["stop_price"]) * position["amount"]
+            assert abs(w["openPosition"]["riskUSD"] - expected_risk) < 1e-6
+    else:
+        assert w["openPosition"] is None
     assert w["exchange"] == "Kraken (paper)"
     assert w["m8State"] in ("ACTIVE", "THROTTLED", "QUARANTINED")
     assert isinstance(w["metrics"]["investment"], (int, float))
@@ -193,3 +202,47 @@ def test_cancel_all_stops_everything(engine_env):
     assert len(res["stoppedInstances"]) == 2
     for i in lake.list_instances(include_stopped=True):
         assert i["status"] == "stopped"
+
+
+def test_pause_is_scoped_to_requested_instance(engine_env):
+    """A targeted pause must never touch sibling instances."""
+    engine, lake, bus, prices = engine_env
+    a = engine.start_instance("EMA_TREND_RSI", "a", "BTC/USD", 1, EMA_TREND_RSI().default_params(), "paper")
+    b = engine.start_instance("EMA_TREND_RSI", "b", "BTC/USD", 1, EMA_TREND_RSI().default_params(), "paper")
+    time.sleep(1.2)
+
+    paused = engine.pause_instance(a["id"])
+    assert paused["status"] == "paused"
+    assert lake.get_instance(b["id"])["status"] == "active"
+    assert engine.instances[b["id"]].loop_started is True
+    engine.cancel_all()
+
+
+def test_resume_after_pause_actually_restarts_loop(engine_env):
+    """Regression: pause -> resume left loop_started=True, so resume silently did nothing."""
+    engine, lake, bus, prices = engine_env
+    inst = engine.start_instance("EMA_TREND_RSI", "a", "BTC/USD", 1, EMA_TREND_RSI().default_params(), "paper")
+    time.sleep(1.2)
+
+    engine.pause_instance(inst["id"])
+    rt = engine.instances[inst["id"]]
+    assert rt.loop_started is False
+
+    resumed = engine.resume_instance(inst["id"])
+    assert resumed["status"] == "active"
+    assert engine.instances[inst["id"]].loop_started is True
+    assert not engine.instances[inst["id"]]._stop.is_set()
+    engine.cancel_all()
+
+
+def test_resume_is_idempotent_when_already_active(engine_env):
+    engine, lake, bus, prices = engine_env
+    inst = engine.start_instance("EMA_TREND_RSI", "a", "BTC/USD", 1, EMA_TREND_RSI().default_params(), "paper")
+    time.sleep(1.2)
+
+    first_thread = engine.instances[inst["id"]]._thread
+    again = engine.resume_instance(inst["id"])
+    assert again["status"] == "active"
+    # same runtime + same thread: no duplicate loop spawned
+    assert engine.instances[inst["id"]]._thread is first_thread
+    engine.cancel_all()
