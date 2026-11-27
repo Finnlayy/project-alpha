@@ -147,14 +147,42 @@ export function leaderboardAgents(agents: ArenaAgent[], limit = LEADERBOARD_LIMI
     .slice(0, Math.max(0, limit));
 }
 
-/** Ranked by realized R, then PnL, then win rate. Never by name luck. */
+/**
+ * Ranking score, mirroring `app/arena/leaderboard.py:score_of` exactly.
+ *
+ * Realized R alone was the previous key; it is size-blind and a two-trade
+ * fluke beat a sixty-trade grind. Score = R shrunk by sample confidence
+ * + a bounded profit-factor bonus - a drawdown penalty. Agents that never
+ * traded score -Infinity: they are listed, never allowed to win.
+ */
+export function leaderboardScore(a: ArenaAgent): number {
+  const trades = a.totalTrades || 0;
+  const r = typeof a.realizedR === 'number' && Number.isFinite(a.realizedR) ? a.realizedR : null;
+  if (!trades || r === null) return -Infinity;
+  const confidence = trades / (trades + 5);
+  const pf = typeof a.profitFactor === 'number' && Number.isFinite(a.profitFactor)
+    ? Math.min(Math.max(a.profitFactor, 0), 10)
+    : null;
+  const pfBonus = pf === null ? 0 : 0.15 * Math.log1p(pf);
+  const ddPenalty = 0.5 * Math.min(a.maxDrawdownPercent ?? 0, 100);
+  return r * confidence + pfBonus - ddPenalty;
+}
+
+/** Total order: traded first, then score, R, PnL per budget, win rate, sample. */
 export function compareForLeaderboard(a: ArenaAgent, b: ArenaAgent): number {
-  const ar = typeof a.realizedR === 'number' && Number.isFinite(a.realizedR) ? a.realizedR : -Infinity;
-  const br = typeof b.realizedR === 'number' && Number.isFinite(b.realizedR) ? b.realizedR : -Infinity;
+  const aTraded = (a.totalTrades || 0) > 0 && typeof a.realizedR === 'number';
+  const bTraded = (b.totalTrades || 0) > 0 && typeof b.realizedR === 'number';
+  if (aTraded !== bTraded) return aTraded ? -1 : 1;
+  const as = leaderboardScore(a);
+  const bs = leaderboardScore(b);
+  if (bs !== as) return bs - as;
+  const ar = typeof a.realizedR === 'number' ? a.realizedR : -Infinity;
+  const br = typeof b.realizedR === 'number' ? b.realizedR : -Infinity;
   if (br !== ar) return br - ar;
   if (b.totalPnL !== a.totalPnL) return b.totalPnL - a.totalPnL;
   if (b.winRate !== a.winRate) return b.winRate - a.winRate;
-  return b.totalTrades - a.totalTrades;
+  if (b.totalTrades !== a.totalTrades) return b.totalTrades - a.totalTrades;
+  return a.id.localeCompare(b.id);
 }
 
 export interface ArenaAgent {
@@ -189,6 +217,14 @@ export interface ArenaAgent {
   m8State?: string;
   /** present when this agent runs a Forge persona (twin provenance + story) */
   persona?: AgentPersona;
+  /** shounen name minted on first leaderboard entry (permanent, from the API) */
+  rankedName?: string | null;
+  /** what the board shows: ranked name when minted, else the strategy name */
+  displayName?: string;
+  /** drawdown is reported by the backend; it used to be a hardcoded zero */
+  maxDrawdownPercent?: number;
+  /** true when the agent has not closed a trade yet (no minted name) */
+  unproven?: boolean;
 }
 
 const AGENT_STYLES: Record<string, { label: string; detail: string; color: string; avatar: string }> = {
@@ -306,7 +342,12 @@ export function buildAgents(
     // story). Numbers stay ledger-derived — the twin never owns its own P&L.
     return {
       id,
+      // `name` stays the raw identity; `displayName` is what the board shows
       name: persona?.name || strategy?.name || queue?.strategyName || worker?.name || id,
+      rankedName: (strategy as any)?.rankedName ?? null,
+      displayName: (strategy as any)?.rankedName || persona?.name || strategy?.name || id,
+      unproven: Boolean((strategy as any)?.unproven),
+      maxDrawdownPercent: num((strategy as any)?.maxDrawdown, 0),
       strategyType: strategy?.strategyType || worker?.strategy || queue?.strategyType || 'UNKNOWN',
       description: strategy?.description || style.detail,
       avatarLabel: persona?.avatar_label || style.avatar,

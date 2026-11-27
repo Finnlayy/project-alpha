@@ -36,7 +36,10 @@ CREATE TABLE IF NOT EXISTS instances (
     interval_min INTEGER, mode VARCHAR, status VARCHAR,
     params_json VARCHAR, created_at BIGINT, stopped_at BIGINT,
     stop_reason VARCHAR, initial_balance DOUBLE, genome_source VARCHAR,
-    description VARCHAR
+    description VARCHAR,
+    ranked_name VARCHAR,
+    ranked_name_at BIGINT,
+    ranked_rank INTEGER
 );
 CREATE TABLE IF NOT EXISTS trades (
     id VARCHAR PRIMARY KEY,
@@ -103,6 +106,15 @@ class DataLake:
             self._conn.execute("ALTER TABLE instances ADD COLUMN program_json VARCHAR")
         if "program_json" not in columns("agents"):
             self._conn.execute("ALTER TABLE agents ADD COLUMN program_json VARCHAR")
+        inst_cols = columns("instances")
+        for col, ddl in (
+            ("ranked_name", "VARCHAR"),
+            ("ranked_name_at", "BIGINT"),
+            ("ranked_rank", "INTEGER"),
+        ):
+            if col not in inst_cols:
+                # the leaderboard name is minted once and never re-rolled
+                self._conn.execute(f"ALTER TABLE instances ADD COLUMN {col} {ddl}")
 
     def __init__(self, path: str):
         self.path = path
@@ -145,7 +157,14 @@ class DataLake:
     def upsert_instance(self, inst: Dict[str, Any]) -> None:
         with self._lock:
             self._conn.execute(
-                """INSERT OR REPLACE INTO instances VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                # explicit column list: positional INSERTs silently corrupt rows
+                # as soon as a migration appends a column
+                """INSERT OR REPLACE INTO instances
+                   (id, strategy_type, name, symbol, interval_min, mode, status,
+                    params_json, created_at, stopped_at, stop_reason, initial_balance,
+                    genome_source, description, program_json,
+                    ranked_name, ranked_name_at, ranked_rank)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 [
                     inst["id"], inst.get("strategy_type", ""), inst.get("name", ""), inst.get("symbol", ""),
                     int(inst.get("interval_min") or 15), inst.get("mode", "paper"), inst.get("status", "active"),
@@ -154,6 +173,9 @@ class DataLake:
                     float(inst.get("initial_balance") or 0.0), inst.get("genome_source"),
                     inst.get("description", ""),
                     json.dumps(inst["program"]) if inst.get("program") else None,
+                    # a minted leaderboard name is permanent once assigned
+                    inst.get("ranked_name"), inst.get("ranked_name_at"),
+                    inst.get("ranked_rank"),
                 ],
             )
 
@@ -206,17 +228,39 @@ class DataLake:
         return out
 
     def get_instance(self, instance_id: str) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            row = self._conn.execute("SELECT * FROM instances WHERE id=?", [instance_id]).fetchone()
-        return self._row_to_instance(row) if row else None
+        rows = self._instance_rows("SELECT * FROM instances WHERE id=?", [instance_id])
+        return rows[0] if rows else None
 
     def list_instances(self, include_stopped: bool = False) -> List[Dict[str, Any]]:
         q = "SELECT * FROM instances"
         if not include_stopped:
             q += " WHERE status IN ('active','paused')"
+        return self._instance_rows(q + " ORDER BY created_at ASC")
+
+    def set_ranked_name(self, instance_id: str, ranked_name: str, rank: int) -> None:
+        """Persist the name minted on first leaderboard entry (write once)."""
         with self._lock:
-            rows = self._conn.execute(q + " ORDER BY created_at ASC").fetchall()
-        return [self._row_to_instance(r) for r in rows]
+            self._conn.execute(
+                "UPDATE instances SET ranked_name=?, ranked_name_at=?, ranked_rank=? "
+                "WHERE id=? AND (ranked_name IS NULL OR ranked_name='')",
+                [ranked_name, int(time.time() * 1000), int(rank), instance_id],
+            )
+
+    def clear_ranked_name(self, instance_id: str) -> None:
+        """Drop an unearned name (agent has no closed trade). Self-healing."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE instances SET ranked_name=NULL, ranked_name_at=NULL, ranked_rank=NULL "
+                "WHERE id=?",
+                [instance_id],
+            )
+
+    def ranked_names(self) -> List[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ranked_name FROM instances WHERE ranked_name IS NOT NULL AND ranked_name<>''"
+            ).fetchall()
+        return [r[0] for r in rows]
 
     def set_instance_status(self, instance_id: str, status: str, stop_reason: Optional[str] = None) -> None:
         stopped_at = int(time.time() * 1000) if status == "stopped" else None
@@ -226,10 +270,35 @@ class DataLake:
                 [status, stopped_at, stop_reason, instance_id],
             )
 
+    _INSTANCE_TABLE = "instances"
+
+    def _instance_columns(self) -> List[str]:
+        """Column names in physical order (DESCRIBE is stable across DuckDB versions)."""
+        with self._lock:
+            return [r[0] for r in self._conn.execute(f"DESCRIBE {self._INSTANCE_TABLE}").fetchall()]
+
+    def _instance_rows(self, query: str, args: Optional[list] = None) -> List[Dict[str, Any]]:
+        """SELECT instances by name, never by position."""
+        cols = self._instance_columns()
+        with self._lock:
+            rows = self._conn.execute(query, args or []).fetchall()
+        return [self._row_to_instance(row, cols) for row in rows]
+
     @staticmethod
-    def _row_to_instance(row) -> Dict[str, Any]:
-        cols = ("id", "strategy_type", "name", "symbol", "interval_min", "mode", "status", "params_json", "created_at", "stopped_at", "stop_reason", "initial_balance", "genome_source", "description", "program_json")
-        d = dict(zip(cols, row))
+    def _row_to_instance(row, columns: Optional[List[str]] = None) -> Dict[str, Any]:
+        # Read by NAME from the cursor, never by position: a migration that adds a
+        # column would otherwise shift every field one slot and turn `program_json`
+        # into `ranked_rank`, corrupting the record (found in review).
+        if columns is not None:
+            d = dict(zip(columns, row))
+        elif hasattr(row, "keys"):  # pragma: no cover - duckdb returns tuples
+            d = {k: row[k] for k in row.keys()}
+        else:  # pragma: no cover - defensive fallback
+            cols = ("id", "strategy_type", "name", "symbol", "interval_min", "mode", "status",
+                    "params_json", "created_at", "stopped_at", "stop_reason", "initial_balance",
+                    "genome_source", "description", "program_json", "ranked_name",
+                    "ranked_name_at", "ranked_rank")
+            d = dict(zip(cols, row))
         d["params"] = json.loads(d.pop("params_json") or "{}")
         raw = d.pop("program_json", None)
         d["program"] = json.loads(raw) if raw else None

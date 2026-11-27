@@ -445,11 +445,18 @@ export default function ArenaOverlay({ onOpenOrchestrator, onNavigate }: Props) 
                 <div className="arena-avatar" aria-hidden="true"><span>{agent.avatarLabel}</span><Bot size={15} /></div>
                 <div className="arena-agent-meta">
                   <div className="arena-agent-line">
-                    <span className="arena-agent-name">{agent.name}</span>
+                    <span className="arena-agent-name" title={agent.rankedName ? `ranked name for ${agent.name}` : agent.name}>
+                      {agent.displayName || agent.name}
+                    </span>
                     <span className={`arena-agent-r ${(agent.realizedR ?? 0) >= 0 ? 'up' : 'down'}`}>{formatR(agent.realizedR)}</span>
                   </div>
                   <div className="arena-agent-line arena-agent-detail">
+                    {/* the raw strategy name survives next to the minted title */}
+                    {agent.rankedName && (
+                      <span className="arena-agent-origin">{agent.name}</span>
+                    )}
                     <span>{agent.totalTrades} trades · {agent.wins}W · {agent.losses}L · {agent.winRate.toFixed(0)}%</span>
+                    {agent.unproven && <span className="arena-agent-unproven">· unproven</span>}
                   </div>
                   {agent.persona?.backstory && (
                     <div className="arena-agent-line arena-agent-story">{agent.persona.backstory}</div>
@@ -495,7 +502,7 @@ export default function ArenaOverlay({ onOpenOrchestrator, onNavigate }: Props) 
                 }}
               >{interval}m</button>
               <span className="text-[10px] text-zinc-400 truncate">
-                {selected ? <>{selected.name} · <b className={selected.signal === 'SELL' ? 'text-rose-400' : 'text-emerald-400'}>{selected.signal !== 'FLAT' ? selected.signal : 'FLAT'}</b> · {selected.openPosition ? '1 of 1 open' : 'no open exposure'}</> : 'select an agent'}
+                {selected ? <>{selected.displayName || selected.name} · <b className={selected.signal === 'SELL' ? 'text-rose-400' : 'text-emerald-400'}>{selected.signal !== 'FLAT' ? selected.signal : 'FLAT'}</b> · {selected.openPosition ? '1 of 1 open' : 'no open exposure'}</> : 'select an agent'}
               </span>
             </div>
             <div className="text-[9px] text-zinc-500 whitespace-nowrap">

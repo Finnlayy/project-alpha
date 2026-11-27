@@ -73,7 +73,7 @@ docker compose up --build
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest tests/ -q      # 160 tests, all deterministic
+.venv/bin/python -m pytest tests/ -q      # 181 tests, all deterministic
 npx tsc --noEmit                          # frontend type check
 bin/forge-smoke                           # Agent Forge end-to-end (needs API + dev server)
 ```
@@ -134,6 +134,37 @@ strategy instance is a **candidate agent** — there are no pre-seeded or fake b
     explains any exclusion).
   The full roster stays reachable via `GET /api/strategies`, so nothing is hidden
   — it is simply not on the board. Click an agent to inspect it.
+
+### How an agent is evaluated
+
+Ranking is not raw R. The score is documented, deterministic and shared
+(`app/arena/leaderboard.py`):
+
+```
+score = realizedR * confidence          # confidence = trades / (trades + 5)
+      + 0.15 * log1p(profitFactor)      # bounded, 0 if undefined
+      - 0.50 * maxDrawdownPercent       # the ride counts
+```
+
+Agents that never traded score `null` and always rank **below every agent that
+has traded**; they are listed but cannot win an empty board. Ties break on
+realized R, then net PnL *relative to the agent's own budget*, then win rate,
+then sample size, then id. Full `evaluation` (trades, win rate, profit factor,
+drawdown in USD and %, expectancy, sample) ships with every row.
+
+### Names are earned
+
+On its **first** leaderboard appearance an agent is named, once, from its own
+characteristics (`app/arena/naming.py`): style flavour + prefix + core noun, with
+a title tier driven by its real R. The name is persisted (`instances.ranked_name`)
+and never re-rolled — a restart or a re-rank cannot rename a competitor. Two
+agents on the same board never share a name, and the raw strategy name stays
+visible next to the title.
+
+An agent with **no closed trade gets no name**: it is shown under its strategy
+name with an `unproven` marker, and is named the moment it qualifies. (A
+`POST /api/leaderboard/names/revoke-unearned` repair endpoint exists for names
+minted before this rule; the board also self-heals on read.)
 - **Chart** draws authentic Kraken OHLC candles (SSE-updated) with the selected
   agent's real stop / target / entry levels and floating R derived from the
   open paper position's initial risk.

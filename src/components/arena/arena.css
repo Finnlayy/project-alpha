@@ -680,3 +680,23 @@
   overflow-wrap: anywhere;
 }
 .forge-compiled-meta code .src-inline { color: #7e93ad; font-size: 9px; }
+
+/* ---------------------------------------------- leaderboard: minted names */
+.arena-agent-origin {
+  color: #6f7b88;
+  font-size: 8px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 0 4px 0 0;
+  border-right: 1px solid #2a323c;
+  margin-right: 4px;
+}
+.arena-agent-unproven {
+  color: #8a7a4a;
+  font-size: 8px;
+  border: 1px solid #4a3f22;
+  border-radius: 3px;
+  padding: 0 4px;
+  margin-left: 6px;
+  vertical-align: middle;
+}

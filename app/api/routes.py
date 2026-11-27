@@ -913,58 +913,105 @@ def strategies_templates(request: Request):
 
 @router.get("/api/strategies")
 def strategies_list(request: Request):
+    """Roster view. `unproven` = no closed trade yet, so no earned name."""
     app = _app(request)
     out = []
     for i in app.lake.list_instances(include_stopped=True):
-        out.append(_instance_to_strategy_view(i))
+        view = _instance_to_strategy_view(i)
+        has_trade = bool(app.lake.trades_for(instance_id=i["id"], limit=1))
+        view["unproven"] = not has_trade
+        if not has_trade:
+            # a name is only valid for an agent that has actually traded
+            view["rankedName"] = None
+            view["displayName"] = i.get("name")
+        out.append(view)
     return out
 
 
 # ---------------------------------------------------------------------------
-# Leaderboard: active agents only, top 10. Same rule the overlay renders.
+# Leaderboard: active agents only, top 10, ranked by outcome.
+# The evaluation lives in app/arena/leaderboard.py (shared, tested, documented).
 # ---------------------------------------------------------------------------
-LEADERBOARD_LIMIT = 10
+from app.arena import leaderboard as arena_board  # noqa: E402
+
+LEADERBOARD_LIMIT = arena_board.LEADERBOARD_LIMIT
 
 
-def _leaderboard_ranked(app: AppState) -> List[Dict[str, Any]]:
-    """Running agents, ranked by realized R then PnL then win rate.
+def _leaderboard_entries(app: AppState, limit: int = LEADERBOARD_LIMIT,
+                         mint_names: bool = True) -> List[arena_board.Entry]:
+    """Every active agent, ranked and cut, with first-entry names minted."""
+    roster = [i for i in app.lake.list_instances(include_stopped=False)
+              if i.get("status") == "active"]
+    trades_by: Dict[str, List[Dict[str, Any]]] = {
+        inst["id"]: app.lake.trades_for(instance_id=inst["id"], limit=10_000)
+        for inst in roster
+    }
+    entries = arena_board.build_board(
+        roster, trades_by,
+        view_fn=lambda inst, trades: _strategy_queue_row(inst, trades),
+        limit=limit,
+    )
+    if mint_names:
+        arena_board.mint_names(entries, app.lake, limit=limit)
+    for entry in entries:
+        record = app.lake.get_instance(entry.row["strategyId"]) or {}
+        entry.row["rankedName"] = entry.row.get("rankedName") or record.get("ranked_name")
+        if not entry.row["rankedName"]:
+            # never traded (or not yet qualified): the raw name, marked unproven
+            entry.row["unproven"] = True
+        entry.row["displayName"] = entry.row.get("rankedName") or entry.row.get("strategyName")
+        entry.row["rankedNameAt"] = record.get("ranked_name_at")
+        entry.row["evaluation"] = entry.metrics.as_dict()
+    return entries
 
-    Eligibility is read from the persisted roster (one source of truth: the lake),
-    not from the in-memory engine dict — a restarted API or a stopped worker must
-    not be able to change who competes. Archived/stopped/paused rows are not
-    entries. The cut to ten happens after ranking, so #1..#10 are the real best.
+
+@router.post("/api/leaderboard/names/revoke-unearned")
+def revoke_unearned_names(request: Request):
+    """Clear names minted for agents that never closed a trade (one-off repair).
+
+    Names are permanent once *earned*; a name handed out before that rule
+    existed is not earned, so it is removed and will be re-minted on the agent's
+    first real trade.
     """
-    rows: List[Dict[str, Any]] = []
-    for i in app.lake.list_instances(include_stopped=False):
-        if i.get("status") != "active":
+    _require_session(request)
+    app = _app(request)
+    cleared = []
+    for inst in app.lake.list_instances(include_stopped=True):
+        if not inst.get("ranked_name"):
             continue
-        trades = [t for t in app.lake.trades_for(instance_id=i["id"], limit=10_000)]
-        net = [float(t.get("net_pnl") or 0.0) for t in trades]
-        wins = [x for x in net if x > 0]
-        r_values = [float(t.get("r_multiple") or 0.0) for t in trades
-                    if t.get("r_multiple") is not None]
-        row = _strategy_queue_row(i, trades)
-        row.update({
-            "realizedR": round(sum(r_values), 4) if trades else None,
-            "winRate": round(100.0 * len(wins) / len(net), 1) if net else 0.0,
-            "eligible": True,
+        if app.lake.trades_for(instance_id=inst["id"], limit=1):
+            continue
+        with app.lake._lock:
+            app.lake._conn.execute(
+                "UPDATE instances SET ranked_name=NULL, ranked_name_at=NULL, ranked_rank=NULL WHERE id=?",
+                [inst["id"]],
+            )
+        cleared.append({"id": inst["id"], "name": inst["ranked_name"]})
+    return {"cleared": cleared, "count": len(cleared)}
+
+
+@router.get("/api/leaderboard/names")
+def leaderboard_names(request: Request):
+    """Minted names, signature techniques and a few alternates per agent."""
+    from app.arena import naming
+
+    app = _app(request)
+    entries = _leaderboard_entries(app)
+    out = []
+    for entry in entries:
+        row = entry.row
+        agent = {"id": row["strategyId"], "strategyType": row.get("strategyType")}
+        out.append({
+            "id": row["strategyId"],
+            "name": row.get("rankedName"),
+            "displayName": row.get("displayName"),
+            "strategyName": row.get("strategyName"),
+            "rank": row.get("rank"),
+            "onLeaderboard": row.get("onLeaderboard"),
+            "technique": naming.technique_for(agent, entry.rank),
+            "alternates": naming.name_candidates(agent, entry.rank, 3),
         })
-        rows.append(row)
-
-    def rank_key(r: Dict[str, Any]):
-        realized_r = r.get("realizedR")
-        return (
-            realized_r if isinstance(realized_r, (int, float)) else float("-inf"),
-            r.get("totalPnL") or 0.0,
-            r.get("winRate") or 0.0,
-            r.get("totalTrades") or 0,
-        )
-
-    rows.sort(key=rank_key, reverse=True)
-    for idx, row in enumerate(rows):
-        row["rank"] = idx + 1
-        row["onLeaderboard"] = idx < LEADERBOARD_LIMIT
-    return rows
+    return {"names": out, "count": len(out)}
 
 
 @router.get("/api/leaderboard/debug")
@@ -978,6 +1025,7 @@ def leaderboard_debug(request: Request):
         rows.append({
             "id": i["id"],
             "name": i.get("name"),
+            "rankedName": i.get("ranked_name"),
             "status": i.get("status"),
             "engine": running.get(i["id"], {}).get("status"),
             "eligible": i.get("status") == "active",
@@ -996,18 +1044,13 @@ def leaderboard_debug(request: Request):
 def leaderboard(request: Request, limit: int = LEADERBOARD_LIMIT):
     """Top-N active agents. Non-active rows are reported, never ranked."""
     app = _app(request)
-    ranked = _leaderboard_ranked(app)
-    total_active = sum(1 for i in app.lake.list_instances(include_stopped=False)
-                       if i.get("status") == "active")
     cap = max(0, min(int(limit or LEADERBOARD_LIMIT), 100))
+    entries = _leaderboard_entries(app, limit=cap)
+    active = sum(1 for i in app.lake.list_instances(include_stopped=False)
+                 if i.get("status") == "active")
     return {
-        "agents": ranked[:cap],
-        "limit": cap,
-        "activeCount": total_active,
-        "eligibleCount": len(ranked),
-        "excludedCount": max(0, total_active - len(ranked)),
-        "truncated": len(ranked) > cap,
-        "rankedBy": "realizedR -> totalPnL -> winRate -> totalTrades",
+        "agents": [e.row for e in entries[:cap]],
+        **arena_board.board_summary(entries, cap, active),
     }
 
 
@@ -1042,6 +1085,9 @@ def _instance_to_strategy_view(i: Dict[str, Any]) -> Dict[str, Any]:
         "createdAt": datetime.fromtimestamp(i["created_at"] / 1000, tz=timezone.utc).isoformat() if i.get("created_at") else None,
         "version": 1,
         "genomeSource": i.get("genome_source") or "",
+        # minted on first leaderboard entry; the raw name is never overwritten
+        "rankedName": i.get("ranked_name"),
+        "displayName": i.get("ranked_name") or i.get("name"),
         "initialBalance": i.get("initial_balance"),
     }
 
@@ -1445,8 +1491,11 @@ def _strategy_queue_row(i: Dict[str, Any], trades: List[Dict[str, Any]]) -> Dict
     mine = [t for t in trades if t.get("instance_id") == i["id"]]
     net = [float(t.get("net_pnl") or 0.0) for t in mine]
     wins = [x for x in net if x > 0]
-    losses = [x for x in net if x <= 0]
-    pf = round(sum(wins) / abs(sum(losses)), 2) if losses and sum(losses) != 0 else (999.0 if wins else 0.0)
+    losses = [x for x in net if x < 0]
+    # real metrics (drawdown, expectancy, profit factor) — the previous version
+    # hardcoded maxDrawdown to 0.0 and inflated PF to 999 for all-win agents
+    m = arena_board.queue_metrics(mine, float(i.get("initial_balance") or 0.0))
+    pf = m["profitFactor"] if m["profitFactor"] is not None else 0.0
     view = _instance_to_strategy_view(i)
     status = view.get("status") or "inactive"
     if status in ("archived", "stopped"):
@@ -1462,11 +1511,12 @@ def _strategy_queue_row(i: Dict[str, Any], trades: List[Dict[str, Any]]) -> Dict
         "totalTrades": len(net),
         "winningTrades": len(wins),
         "losingTrades": len(losses),
-        "winRate": round(100.0 * len(wins) / len(net), 1) if net else 0.0,
+        "winRate": m["winRate"],
         "volumeTradedUSD": round(sum(float(t.get("notional_usd") or 0.0) for t in mine), 2),
         "profitFactor": pf,
-        "maxDrawdown": 0.0,
-        "avgTradeReturn": round(sum(net) / len(net), 2) if net else 0.0,
+        "maxDrawdown": m["maxDrawdownPercent"],
+        "maxDrawdownUSD": m["maxDrawdownUSD"],
+        "avgTradeReturn": m["expectancyUSD"],
         "bestTrade": round(max(net), 2) if net else 0.0,
         "worstTrade": round(min(net), 2) if net else 0.0,
         "trades": mine[-50:][::-1],
