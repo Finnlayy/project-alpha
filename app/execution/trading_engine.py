@@ -32,6 +32,13 @@ from app.execution.FeeEngine import FeeEngine
 from app.execution.LeverageEngine import LeverageEngine
 from app.execution.M8StateEngine import M8StateEngine, StrategyState
 from app.execution.TradeChurnGuard import ChurnGuardConfig, TradeChurnGuard
+from app.execution.order_ticket import (
+    KrakenPairSpecs,
+    OrderIntent,
+    build_ticket,
+    order_userref,
+    ticket_summary,
+)
 from app.kraken.spot_client import KrakenError, KrakenSpotClient
 from app.logbus import LogBus
 from app.storage.lake import DataLake
@@ -73,6 +80,9 @@ class InstanceRuntime:
         self.last_mark: Optional[float] = None
         self.last_error: Optional[str] = None
         self.waiting = False
+        self.last_ticket: Optional[Dict[str, Any]] = None
+        self.last_ticket_at: Optional[float] = None
+        self.blocked_orders: int = 0
         self.loop_started = False
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -87,6 +97,7 @@ class TradingEngine:
         self.fee_engine = FeeEngine()
         self.leverage_engine = LeverageEngine(max_allowed_leverage=10.0)
         self.m8 = M8StateEngine(redis_client=None)
+        self.pair_specs = KrakenPairSpecs(self.spot)
         self.instances: Dict[str, InstanceRuntime] = {}
         self._lock = threading.RLock()
         self._ws_service = None  # injected by the app if available
@@ -271,6 +282,12 @@ class TradingEngine:
     def _candles(self, rt: InstanceRuntime) -> List[Dict[str, Any]]:
         symbol = rt.spec["symbol"]
         iv = int(rt.spec["interval_min"])
+        # Offline replay (candle_override) is the ONLY substitute for live data:
+        # Kraken's OHLC is unreachable from a sandbox, so recorded/fixture bars
+        # are served here while every downstream step stays production code.
+        override = getattr(rt, "candle_override", None)
+        if override:
+            return override[-400:]
         # 1) live REST (authoritative)
         # Kraken envelope: {"error": [], "result": {<pair>: [[t,o,h,l,c,vwap,vol,count],...], "last": ...}}
         try:
@@ -388,7 +405,8 @@ class TradingEngine:
         # --- churn guard + fee hurdle (target = TP if set, else 1x stop distance) ---
         stop_price = float(decision.get("stop") or mark * (0.97 if side == "long" else 1.03))
         target_price = float(decision.get("take_profit") or mark + (mark - stop_price))
-        entry_ok, entry_reason = rt.churn.validate_entry_signal(iid, mark, target_price, 0.0005)
+        # the hurdle is judged against the fee actually charged on this account
+        entry_ok, entry_reason = rt.churn.validate_entry_signal(iid, mark, target_price, self.settings.fee_rate)
         if not entry_ok:
             rt.last_error = f"churn guard: {entry_reason}"
             self.bus.emit("warn", "ChurnGuard", f"entry rejected for {iid}: {entry_reason}", iid)
@@ -410,19 +428,41 @@ class TradingEngine:
             self.bus.emit("warn", "LeverageEngine", f"{iid}: {sizing.rejection_reason}", iid)
             return
         if sizing.quantity_contracts <= 0:
+            rt.last_error = "sizing produced zero quantity"
             return
 
         slip = 2.0 / 10_000.0
         fill = mark * (1 + slip) if side == "long" else mark * (1 - slip)
-        notional = sizing.notional_usd
-        fee = notional * (0.0005 if spec["mode"] == "live" else 0.0002)
+
+        # --- exchange conformance: identical for paper and live -------------
+        # The paper run produces the exact order that WOULD be signed and sent;
+        # if the ticket is not valid the order does not exist in either queue.
+        ticket, intent, summary = self._build_ticket(rt, side, "open", sizing.quantity_contracts, mark, fill)
+        rt.last_ticket = summary
+        rt.last_ticket_at = time.time()
+        self._record_ticket(rt, summary)
+        if not ticket.ok:
+            rt.blocked_orders += 1
+            rt.last_error = "order blocked: " + "; ".join(ticket.errors)
+            self.bus.emit(
+                "error", "OrderTicket",
+                f"{iid}: order BLOCKED before transmission — {'; '.join(ticket.errors)}",
+                iid,
+            )
+            return
+        for warning in ticket.warnings:
+            self.bus.emit("warn", "OrderTicket", f"{iid}: {warning}", iid)
+
+        # one fee model for both modes: the account's real maker tier
+        fee = round(ticket.notional_usd * self.settings.fee_rate, 6)
+        notional = ticket.notional_usd
 
         rt.position = {
             "id": f"pos-{uuid.uuid4().hex[:10]}",
             "side": side,
             "entry_mark": mark,
-            "entry_price": fill,
-            "amount": sizing.quantity_contracts,
+            "entry_price": ticket.price,
+            "amount": ticket.volume,
             "notional_usd": notional,
             "fee_usd": fee,
             "funding_usd": 0.0,
@@ -433,12 +473,55 @@ class TradingEngine:
             "stop_price": decision.get("stop"),
             "take_profit_price": decision.get("take_profit"),
             "params": dict(rt.params),
+            "order_ticket": summary,
+            "order_id": None,
         }
-        self.bus.emit("trade", "Execution", f"OPEN {side.upper()} {rt.strategy.name} {spec['symbol']} qty={sizing.quantity_contracts:.6f} @ {fill:.4f} (mark {mark:.4f}, fee {fee:.4f}, {spec['mode']})", iid)
+        self.bus.emit(
+            "trade", "Execution",
+            f"OPEN {side.upper()} {rt.strategy.name} {spec['symbol']} qty={ticket.volume} @ {ticket.price} "
+            f"(mark {mark:.4f}, fee {fee:.4f}, {spec['mode']}, ticket={'VALID' if ticket.ok else 'BLOCKED'})",
+            iid,
+        )
 
         # LIVE mode: place the real order (best-effort; paper position stays source of truth for PnL)
         if spec["mode"] == "live":
-            self._place_live_order(rt, "open", sizing)
+            self._place_live_order(rt, "open", sizing, summary)
+
+    # ------------------------------------------------------- order tickets
+    def _build_ticket(self, rt: InstanceRuntime, side: str, action: str, quantity: float,
+                      mark: float, fill: float) -> tuple:
+        """Broker ticket for the order this decision produced (paper or live)."""
+        intent = OrderIntent(
+            instance_id=rt.spec["id"],
+            symbol=rt.spec["symbol"],
+            side="buy" if side == "long" else "sell",
+            action=action,
+            quantity=quantity,
+            mark_price=mark,
+            expected_fill=fill,
+            stop_price=(rt.position or {}).get("stop_price") if action == "close" else None,
+            take_profit_price=None,
+            mode=rt.spec["mode"],
+            reason="SIGNAL" if action == "open" else "EXIT",
+        )
+        intent.market_type = "PERP" if rt.spec.get("market_type") == "PERP" else "SPOT"
+        pair_spec = self.pair_specs.get(rt.spec["symbol"])
+        ticket = build_ticket(intent, pair_spec)
+        # one userref, minted once: the ticket, the wire request and the lake row
+        # must all carry the same value or reconciliation is impossible
+        ticket.userref = order_userref(f"{rt.spec['id']}-{action}-{time.time_ns()}")
+        return ticket, intent, ticket_summary(ticket, intent)
+
+    def _record_ticket(self, rt: InstanceRuntime, summary: Dict[str, Any]) -> None:
+        """Persist the ticket so a paper run is auditable line by line."""
+        pos = rt.position
+        if pos is not None:
+            pos["order_ticket"] = summary
+        user_id = f"{rt.spec['id']}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
+        try:
+            self.lake.add_order_ticket(user_id, rt.spec["id"], rt.spec["mode"], summary)
+        except Exception as exc:  # noqa: BLE001 - never let bookkeeping kill the loop
+            self.bus.emit("warn", "OrderTicket", f"{rt.spec['id']}: ticket not persisted ({exc})", rt.spec["id"])
 
     def _check_position_exits(self, rt: InstanceRuntime, mark: float) -> None:
         pos = rt.position
@@ -481,9 +564,30 @@ class TradingEngine:
             pos["mae"] = min(pos["mae"], (pos["entry_price"] - exit_mark) / pos["entry_price"] * 100.0)
         slip = 2.0 / 10_000.0
         exit_fill = exit_mark * (1 - slip) if pos["side"] == "long" else exit_mark * (1 + slip)
+
+        # --- closing ticket: same conformance gate as the entry ---------------
+        close_side = "sell" if pos["side"] == "long" else "buy"
+        c_ticket, c_intent, c_summary = self._build_ticket(
+            rt, close_side, "close", pos["amount"], exit_mark, exit_fill
+        )
+        rt.last_ticket = c_summary
+        rt.last_ticket_at = time.time()
+        self._record_ticket(rt, c_summary)
+        if not c_ticket.ok:
+            rt.blocked_orders += 1
+            rt.last_error = "close blocked: " + "; ".join(c_ticket.errors)
+            self.bus.emit(
+                "error", "OrderTicket",
+                f"{iid}: CLOSE {reason} BLOCKED before transmission — {'; '.join(c_ticket.errors)}",
+                iid,
+            )
+            return
+        exit_fill = c_ticket.price
+        exit_amount = c_ticket.volume
+
         direction = 1 if pos["side"] == "long" else -1
-        gross = (exit_fill - pos["entry_price"]) * pos["amount"] * direction
-        fee = pos["notional_usd"] * (0.0005 if rt.spec["mode"] == "live" else 0.0002)
+        gross = (exit_fill - pos["entry_price"]) * exit_amount * direction
+        fee = round(c_ticket.notional_usd * self.settings.fee_rate, 6)
         net = gross - fee - pos.get("funding_usd", 0.0)
 
         # MFE/MAE based R-multiples + autopsy zone (real math)
@@ -508,8 +612,8 @@ class TradingEngine:
             "ts_close": int(time.time() * 1000),
             "entry_price": pos["entry_price"],
             "exit_price": exit_fill,
-            "amount": pos["amount"],
-            "notional_usd": pos["notional_usd"],
+            "amount": exit_amount,
+            "notional_usd": c_ticket.notional_usd,
             "fee_usd": fee,
             "funding_usd": pos.get("funding_usd", 0.0),
             "gross_pnl": gross,
@@ -548,7 +652,7 @@ class TradingEngine:
         )
 
         if rt.spec["mode"] == "live":
-            self._place_live_order(rt, "close", None)
+            self._place_live_order(rt, "close", None, c_summary)
 
     @staticmethod
     def _autopsy(pnl_pct: float, mfe_pct: float, mae_pct: float, stop_dist_pct: float, exit_reason: str):
@@ -562,10 +666,28 @@ class TradingEngine:
 
     @staticmethod
     def _run_async(coro):
-        return asyncio.new_event_loop().run_until_complete(coro)
+        """Run an M8 coroutine from sync code, whatever context we are in.
+
+        The engine is called both from its own scheduler thread and from sync
+        paths inside async FastAPI handlers. ``new_event_loop().run_until_complete``
+        raises "Cannot run the event loop while another loop is running" in the
+        latter case, which used to abort a trade close halfway through (trade
+        written, M8 state never updated). Running the coroutine on a throwaway
+        thread with its own loop works from any context.
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
 
     # ---------------------------------------------------------------- live
-    def _place_live_order(self, rt: InstanceRuntime, action: str, sizing: Optional[Any]) -> None:
+    def _place_live_order(self, rt: InstanceRuntime, action: str, sizing: Optional[Any],
+                          summary: Optional[Dict[str, Any]] = None) -> None:
         """Place the REAL Kraken order for live instances. Failures are logged;
         the paper shadow position keeps running as the source of truth.
 
@@ -585,16 +707,51 @@ class TradingEngine:
                         raise KrakenError("live PERP order needs KRAKEN_FUTURES_API_KEY / KRAKEN_FUTURES_PRIVATE_KEY")
                     fut = KrakenFuturesClient(self.settings)
                     contract = KrakenFuturesClient.symbol_to_contract(spec["symbol"])
-                    res = fut.send_order(contract, side, sizing.quantity_contracts, order_type="post" if price else "mkt", limit_price=price)
+                    wire = (summary or {}).get("wouldSign") or {}
+                    res = fut.send_order(
+                        contract, side,
+                        float(wire.get("volume") or sizing.quantity_contracts),
+                        order_type="post" if price else "mkt", limit_price=price,
+                    )
                     self.bus.emit("info", "KrakenLive", f"futures order placed: {(res.get('sendStatus') or res)}", spec["id"])
                 else:
                     if not self.settings.spot.configured:
                         raise KrakenError("live spot order needs KRAKEN_SPOT_API_KEY / KRAKEN_SPOT_PRIVATE_KEY")
                     native = KrakenSpotClient.pair_to_native(spec["symbol"])
-                    res = self.spot.add_order(native, side, "limit", sizing.quantity_contracts, price=price, oflags="post")
+                    wire = (summary or {}).get("wouldSign") or {}
+                    res = self.spot.add_order(
+                        native, side, "limit",
+                        float(wire.get("volume") or sizing.quantity_contracts),
+                        price=float(wire.get("price") or price),
+                        oflags="post",
+                        userref=int(wire["userref"]) if wire.get("userref") else None,
+                    )
                     self.bus.emit("info", "KrakenLive", f"spot order placed: {res.get('result', res)}", spec["id"])
-            else:
-                self.bus.emit("warn", "KrakenLive", "close action deferred to ClosePosition/manual (not auto-fired to avoid runaway live orders)", spec["id"])
+            elif action == "close":
+                # A live position must be flattened the same way paper closes it,
+                # otherwise paper and live PnL diverge on every single trade.
+                # The volume comes from the validated closing ticket, and this
+                # only ever runs for an instance that actually held the position.
+                wire = (summary or {}).get("wouldSign") or {}
+                if not wire.get("volume") or not wire.get("price"):
+                    raise KrakenError("live close has no validated closing ticket")
+                volume = float(wire["volume"])
+                price = float(wire["price"])
+                side = "sell" if wire["type"] == "buy" else "buy"
+                if is_perp:
+                    if not self.settings.futures.configured:
+                        raise KrakenError("live PERP close needs KRAKEN_FUTURES_API_KEY / KRAKEN_FUTURES_PRIVATE_KEY")
+                    fut = KrakenFuturesClient(self.settings)
+                    contract = KrakenFuturesClient.symbol_to_contract(spec["symbol"])
+                    res = fut.send_order(contract, side, volume, order_type="mkt", reduce_only=True)
+                    self.bus.emit("info", "KrakenLive", f"futures flatten sent: {(res.get('sendStatus') or res)}", spec["id"])
+                else:
+                    if not self.settings.spot.configured:
+                        raise KrakenError("live spot close needs KRAKEN_SPOT_API_KEY / KRAKEN_SPOT_PRIVATE_KEY")
+                    native = KrakenSpotClient.pair_to_native(spec["symbol"])
+                    res = self.spot.add_order(native, side, "limit", volume, price=price,
+                                              oflags="post", userref=wire.get("userref"))
+                    self.bus.emit("info", "KrakenLive", f"spot flatten sent: {res.get('result', res)}", spec["id"])
         except KrakenError as e:
             self.bus.emit("error", "KrakenLive", f"live order failed: {str(e)[:200]}", spec["id"])
 
@@ -622,6 +779,8 @@ class TradingEngine:
                     "last_error": r.last_error,
                     "waiting": r.waiting,
                     "last_tick": r.last_tick,
+                    "last_order_ticket": r.last_ticket,
+                    "blocked_orders": r.blocked_orders,
                 }
                 for r in rts
             ]

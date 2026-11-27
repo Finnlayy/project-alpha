@@ -73,7 +73,7 @@ docker compose up --build
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest tests/ -q      # 133 tests, all deterministic
+.venv/bin/python -m pytest tests/ -q      # 149 tests, all deterministic
 npx tsc --noEmit                          # frontend type check
 bin/forge-smoke                           # Agent Forge end-to-end (needs API + dev server)
 ```
@@ -85,6 +85,10 @@ Test notes:
 - Backtest/optimizer tests use deterministic synthetic candles **as fixtures**
   (standard practice) — the engines themselves only ever consume whatever
   candles they are given, and in production that means real Kraken OHLC.
+- `tests/test_paper_execution.py` runs the whole paper cycle (signal → ticket →
+  fill → exit → lake → M8 → vault) and proves the outbound Kraken request is
+  well-formed and correctly signed without sending anything. See
+  [Verifying the paper path without an exchange](#verifying-the-paper-path-without-an-exchange).
 
 ## MCP Server (LLM Integration)
 
@@ -300,20 +304,67 @@ The importer writes only rows present in the input and reports exact counts.
 Kraken WS v2 / REST OHLC ──► candles (DuckDB lake + WS cache)
         │
         ▼
-per-instance loop (real strategy code, app/strategies/registry.py)
+per-instance loop (real strategy code, app/strategies/registry.py,
+                   or a compiled twin, app/agents/compiled.py)
         │
         ├─ M8 state gate (budget multiplier, quarantine)
         ├─ TradeChurnGuard (cooldown, daily cap, fee hurdle)
         ├─ LeverageEngine (sizing, max-leverage caps)
         ▼
-PAPER: deterministic fill at live mark ± slippage, ledger in DuckDB
-LIVE:  real Kraken order via the signed clients (passkey-gated mode switch)
+OrderTicket (app/execution/order_ticket.py)  ◄── identical for paper and live
+   ├─ pair metadata from /0/public/AssetPairs (fallback: last captured spec)
+   ├─ volume truncated to lot_decimals · price snapped to tick_size
+   ├─ ordermin / costmin / pair-status checks · userref (int32) · post-only
+   └─ BLOCKED tickets are never "filled": paper refuses what Kraken would refuse
+        │
+PAPER: fill at live mark ± 2bp slippage, fee = notional × settings.fee_rate
+       ticket + wire payload stored in `order_tickets` (auditable, replayable)
+LIVE:  the SAME ticket goes to the signed Kraken client (spot AddOrder or
+       futures sendorder); open and close are both wired
         │
         ▼
 close → AutopsyProcessor (zones, R-multiple, MFE/MAE capture)
       → M8 budget update → profit sweep → vault_ledger
       → events → SSE telemetry → UI
 ```
+
+### Verifying the paper path without an exchange
+
+A sandbox or CI box cannot reach Kraken, so "the paper run worked" needs proof
+that the order *would* have been accepted. Three checks provide it, all offline:
+
+| check | what it proves | endpoint / test |
+|---|---|---|
+| **marshalling + signing** | the urlencoded body is byte-identical to what `add_order` builds, and it signs with the documented Kraken algorithm (vector verified) | `GET /api/execution/paper/validate` |
+| **transport capture** | the production `_place_live_order` is executed with `_request` replaced by a recorder — the captured `AddOrder` params and `PF_XBTUSD` futures payload are validated against real pair rules | same endpoint, `transport` key |
+| **candle replay** | fixture bars are fed through the real `_tick` loop bar by bar: signal → sizing → churn guard → ticket → fill → MFE/MAE → stop/TP/rule exit → lake → M8 → vault | `POST /api/execution/paper/replay` |
+
+The validator is checked in both directions: it accepts orderable sizes and
+**rejects** what Kraken rejects (below `ordermin`, below `costmin`, zero volume),
+so a green run is not a pass-through.
+
+Replay never writes fixture bars into the shared candle table — the bars are
+served through `rt.candle_override`, which is the only substitution for live
+candles; everything after it is production code. It is documented as such in the
+response (`candleSource`).
+
+Every order the engine builds — paper and live, accepted or blocked — is stored
+with its exact wire payload:
+
+```
+GET /api/execution/order-tickets?instanceId=…   →  tickets, wireParams, errors, warnings
+```
+
+Known, deliberate differences between paper and live:
+
+* **Fee rate** is one account-level setting (`ALPHA_FEE_RATE`, default `0.0016`
+  maker) used by both modes. It is not a per-mode constant, so paper PnL matches
+  the live account's current Kraken tier instead of flattering it.
+* **Fill model** is deterministic: 2 bp slippage and an immediate fill. Live
+  post-only orders can rest unfilled, so live execution adds timing risk that
+  paper does not model.
+* **Live requires credentials**; without them `start_instance` refuses live mode
+  up front rather than half-trading.
 
 ## Repository layout
 

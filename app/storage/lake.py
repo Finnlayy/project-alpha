@@ -62,6 +62,14 @@ CREATE TABLE IF NOT EXISTS state_machine (
 CREATE TABLE IF NOT EXISTS events (
     id BIGINT, ts BIGINT, level VARCHAR, module VARCHAR, message VARCHAR, strategy_id VARCHAR
 );
+CREATE TABLE IF NOT EXISTS order_tickets (
+    id VARCHAR PRIMARY KEY,
+    instance_id VARCHAR, created_at BIGINT, mode VARCHAR, pair VARCHAR,
+    action VARCHAR, side VARCHAR, ordertype VARCHAR,
+    volume DOUBLE, price DOUBLE, notional_usd DOUBLE,
+    ok BOOLEAN, errors_json VARCHAR, warnings_json VARCHAR,
+    wire_json VARCHAR, pair_spec_source VARCHAR
+);
 CREATE TABLE IF NOT EXISTS paper_accounts (
     mode VARCHAR PRIMARY KEY, balance_usd DOUBLE, updated_at BIGINT
 );
@@ -148,6 +156,54 @@ class DataLake:
                     json.dumps(inst["program"]) if inst.get("program") else None,
                 ],
             )
+
+    # ------------------------------------------------------------ order tickets
+    def add_order_ticket(self, ticket_id: str, instance_id: str, mode: str,
+                         summary: Dict[str, Any]) -> None:
+        """Persist an order ticket, valid or blocked — paper and live alike."""
+        intent = summary.get("intent") or {}
+        tk = summary.get("ticket") or {}
+        with self._lock:
+            self._conn.execute(
+                """INSERT OR REPLACE INTO order_tickets
+                   (id, instance_id, created_at, mode, pair, action, side, ordertype,
+                    volume, price, notional_usd, ok, errors_json, warnings_json,
+                    wire_json, pair_spec_source)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                [
+                    ticket_id, instance_id, int(time.time() * 1000), mode, intent.get("symbol"),
+                    intent.get("action"), tk.get("type"), tk.get("ordertype"),
+                    float(tk.get("volume") or 0), float(tk.get("price") or 0),
+                    float(tk.get("notionalUsd") or 0), bool(tk.get("ok")),
+                    json.dumps(summary.get("blockers") or []),
+                    json.dumps(summary.get("warnings") or []),
+                    json.dumps(summary.get("wouldSign")) if summary.get("wouldSign") else None,
+                    tk.get("pairSpecSource"),
+                ],
+            )
+
+    def order_tickets_for(self, instance_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        q = "SELECT * FROM order_tickets"
+        args: List[Any] = []
+        if instance_id:
+            q += " WHERE instance_id=?"
+            args.append(instance_id)
+        q += " ORDER BY created_at DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(q, args).fetchall()
+        cols = ("id", "instance_id", "created_at", "mode", "pair", "action", "side", "ordertype",
+                "volume", "price", "notional_usd", "ok", "errors_json", "warnings_json",
+                "wire_json", "pair_spec_source")
+        out = []
+        for r in rows:
+            d = dict(zip(cols, r))
+            d["errors"] = json.loads(d.pop("errors_json") or "[]")
+            d["warnings"] = json.loads(d.pop("warnings_json") or "[]")
+            raw = d.pop("wire_json", None)
+            d["wireParams"] = json.loads(raw) if raw else None
+            out.append(d)
+        return out
 
     def get_instance(self, instance_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:

@@ -429,6 +429,93 @@ def spot_closed_orders(request: Request):
         raise HTTPException(status_code=502, detail=str(e))
 
 
+# ---------------------------------------------------------------------------
+# Paper-execution verification: proves the outbound order would be accepted
+# ---------------------------------------------------------------------------
+@router.get("/api/execution/paper/validate")
+def validate_paper_execution_endpoint(request: Request, symbol: str = "BTC/USD",
+                                      quantity: float = 0.0123, mark: float = 90000.0):
+    """Run the full offline order validation (marshalling, signing, live path).
+
+    Nothing is transmitted: the live order function is executed with its
+    transport replaced by a recorder, so the request it *would* send is captured
+    and then validated against real Kraken pair rules.
+    """
+    from app.execution.paper_validation import validate_paper_execution
+
+    app = _app(request)
+    spec = app.engine.pair_specs.get(symbol)
+    out = validate_paper_execution(symbol=symbol, quantity=quantity, mark=mark, spec_source=spec)
+    out["perp"] = validate_paper_execution(symbol=symbol, quantity=quantity, mark=mark,
+                                           perp=True, spec_source=spec)
+    return out
+
+
+@router.post("/api/execution/paper/replay")
+async def replay_paper_execution(request: Request):
+    """Replay fixture candles through the real tick/order/close path.
+
+    The sandbox cannot reach Kraken's OHLC, so the bars are generated here and
+    fed in bar by bar; everything downstream is production code. The response
+    says so explicitly so a PASS is never mistaken for a live-data run.
+    """
+    import numpy as np
+
+    from app.execution.paper_validation import replay_candles
+
+    app = _app(request)
+    body = await request.json() if await request.body() else {}
+    pair = body.get("pair") or "BTC/USD"
+    interval = int(body.get("interval") or 60)
+    bars = int(body.get("bars") or 320)
+    seed = int(body.get("seed") or 7)
+    instance_id = body.get("instanceId")
+
+    if instance_id:
+        rt = app.engine.instances.get(instance_id)
+        if rt is None:
+            raise HTTPException(status_code=404, detail="instance is not running")
+    else:
+        program = None
+        agent_id = body.get("agentId")
+        if agent_id:
+            program = (app.lake.get_agent(agent_id) or {}).get("program")
+        if not program:
+            raise HTTPException(status_code=422, detail="either instanceId or agentId with a compiled program is required")
+        row = app.engine.start_instance(
+            strategy_type="COMPILED_TWIN", name=f"replay {agent_id}", symbol=pair,
+            interval_min=interval, params=body.get("params") or {}, mode="paper",
+            genome_source=str(agent_id), program=program,
+        )
+        app.engine._stop_loop(app.engine.instances[row["id"]])  # test owns the ticks
+        rt = app.engine.instances[row["id"]]
+
+    rng = np.random.default_rng(seed)
+    price = 30000 * np.exp(np.cumsum(rng.normal(float(body.get("drift") or -0.0006), 0.004, bars)))
+    rows = []
+    for i, p in enumerate(price):
+        o = float(p)
+        c = float(p * (1 + rng.normal(0, 0.001)))
+        rows.append({"time": int(time.time()) - (bars - i) * interval * 60,
+                     "open": o, "high": max(o, c) * 1.001, "low": min(o, c) * 0.999,
+                     "close": c, "volume": 100.0})
+    stop_after = body.get("stopAfterTrades")
+    return replay_candles(app.engine, rt, rows, stop_after_trades=int(stop_after) if stop_after else None)
+
+
+@router.get("/api/execution/order-tickets")
+def order_tickets(request: Request, instanceId: Optional[str] = None, limit: int = 100):
+    """Every order the engine built — paper and live — with its wire payload."""
+    app = _app(request)
+    rows = app.lake.order_tickets_for(instanceId, limit=limit)
+    return {
+        "tickets": rows,
+        "count": len(rows),
+        "blocked": sum(1 for r in rows if not r.get("ok")),
+        "wouldSignCount": sum(1 for r in rows if r.get("wireParams")),
+    }
+
+
 @router.get("/api/kraken/spot/trades-history")
 def spot_trades_history(request: Request, type: str = "all"):
     app = _app(request)

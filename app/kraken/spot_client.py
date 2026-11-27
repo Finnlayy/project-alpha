@@ -148,8 +148,9 @@ class KrakenSpotClient:
             params["since"] = since
         return self._request("GET", "/0/public/OHLC", params)
 
-    def asset_pairs(self) -> Dict[str, Any]:
-        return self._request("GET", "/0/public/AssetPairs")
+    def asset_pairs(self, pair: Optional[str] = None) -> Dict[str, Any]:
+        params = {"pair": pair} if pair else None
+        return self._request("GET", "/0/public/AssetPairs", params)
 
     def assets(self) -> Dict[str, Any]:
         return self._request("GET", "/0/public/Assets")
@@ -220,6 +221,8 @@ class KrakenSpotClient:
         oflags: str = "post",
         validate: bool = False,
         leverage: Optional[int] = None,
+        userref: Optional[int] = None,
+        reduce_only: bool = False,
     ) -> Dict[str, Any]:
         """Real order placement. side: buy|sell · ordertype: market|limit|stop-loss|...
 
@@ -241,6 +244,11 @@ class KrakenSpotClient:
             params["price2"] = f"{price2:.10f}".rstrip("0").rstrip(".")
         if leverage:
             params["leverage"] = leverage
+        if userref is not None:
+            # Kraken: signed 32-bit integer; used to reconcile the order later.
+            if not (-2**31 <= int(userref) <= 2**31 - 1):
+                raise ValueError("userref must be a signed 32-bit integer")
+            params["userref"] = str(int(userref))
         if validate:
             params["validate"] = True
         return self._request("POST", "/0/private/AddOrder", params, private=True)
