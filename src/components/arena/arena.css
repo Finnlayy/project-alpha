@@ -637,3 +637,46 @@
   background: #16233a; border: 1px solid #26384f; border-radius: 7px;
   color: #b6cbe3; font-size: 11px; line-height: 1.5;
 }
+
+/* ── compiled twin logic view ────────────────────────────────────────────── */
+.forge-compiled { display: grid; gap: 10px; }
+.forge-compiled-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.forge-rules { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.forge-rules th {
+  text-align: left; font-size: 9.5px; letter-spacing: 0.08em; color: #7dd3fc;
+  padding: 6px 8px 6px 0; white-space: nowrap; vertical-align: top; width: 1%;
+}
+.forge-rules td { padding: 6px 8px 6px 0; border-top: 1px solid #1b2b3f; }
+.forge-rules code {
+  font-family: ui-monospace, Menlo, monospace; font-size: 10.5px;
+  color: #e7edf5; background: #0b1320; border: 1px solid #1e2e44;
+  border-radius: 5px; padding: 2px 6px; display: inline-block; line-height: 1.5;
+}
+.forge-rules td.src { color: #a78bfa; font-size: 10px; white-space: nowrap; }
+.forge-compiled-meta { display: grid; gap: 6px; font-size: 10.5px; }
+.forge-compiled-meta > div { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.forge-compiled-meta span { color: #6f839c; min-width: 108px; }
+.forge-compiled-meta code {
+  background: #172a42; border: 1px solid #294561; color: #b6cbe3;
+  border-radius: 5px; padding: 2px 6px; font-family: ui-monospace, Menlo, monospace;
+}
+.forge-compiled-meta code.warn { background: #3a2a12; border-color: #6b4c1a; color: #fbd38d; }
+.forge-notes-block { font-size: 10.5px; color: #8698ae; }
+.forge-notes-block summary { cursor: pointer; font-weight: 600; color: #9fb0c6; padding: 3px 0; }
+.forge-notes-block.warn summary { color: #fbd38d; }
+.forge-notes-block ul { margin: 5px 0 0; padding-left: 16px; display: grid; gap: 3px; }
+.forge-notes-block code { color: #c4b5fd; font-family: ui-monospace, Menlo, monospace; font-size: 9.5px; }
+
+.arena-twin-rules { margin: 6px 0; display: grid; gap: 4px; }
+.arena-twin-rules ul { list-style: none; margin: 2px 0 0; padding: 0; display: grid; gap: 3px; }
+.arena-twin-rules li { display: flex; gap: 6px; align-items: baseline; }
+.arena-twin-rules .side {
+  color: #7dd3fc; font-size: 9px; letter-spacing: 0.06em; text-transform: uppercase;
+  min-width: 68px; flex: none;
+}
+.arena-twin-rules code {
+  font-family: ui-monospace, Menlo, monospace; font-size: 9.5px; color: #cfdceb;
+  background: #0e1927; border: 1px solid #1b2b3f; border-radius: 4px; padding: 1px 5px;
+  overflow-wrap: anywhere;
+}
+.forge-compiled-meta code .src-inline { color: #7e93ad; font-size: 9px; }

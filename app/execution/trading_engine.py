@@ -19,6 +19,7 @@ reports 'waiting_for_market_data' — it never invents prices.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 import time
@@ -45,8 +46,19 @@ MARKET_TYPES = {"SPOT", "PERP"}
 class InstanceRuntime:
     def __init__(self, spec: Dict[str, Any]):
         self.spec = spec  # full instance row from the lake
-        self.strategy: Strategy = get_strategy(spec["strategy_type"])
-        self.params = self.strategy.clamp_genes(dict(spec.get("params", {})))
+        program = None
+        raw_program = spec.get("program_json") or spec.get("program")
+        if raw_program:
+            program = json.loads(raw_program) if isinstance(raw_program, str) else raw_program
+        if program:
+            # A compiled twin: the decision logic was read out of its source repo.
+            from app.agents.compiled import CompiledTwin
+
+            self.strategy: Strategy = CompiledTwin(program)
+            self.params = dict(self.strategy.clamp_genes({}))
+        else:
+            self.strategy = get_strategy(spec["strategy_type"])
+            self.params = self.strategy.clamp_genes(dict(spec.get("params", {})))
         self.state = StrategyState(
             strategy_id=spec["id"],
             status="ACTIVE",
@@ -116,6 +128,7 @@ class TradingEngine:
         mode: Optional[str] = None,
         genome_source: str = "",
         initial_balance: Optional[float] = None,
+        program: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         mode = mode or self.settings.execution_mode
         if mode not in ("paper", "live"):
@@ -136,6 +149,10 @@ class TradingEngine:
             "initial_balance": initial_balance or self.settings.base_budget_usd,
             "genome_source": genome_source,
         }
+        if program:
+            # the compiled rule program runs this instance instead of a registry class
+            row["strategy_type"] = row["strategy_type"] or "COMPILED_TWIN"
+            row["program"] = program
         self.lake.upsert_instance(row)
         self.lake.upsert_state(inst_id, "ACTIVE", row["initial_balance"], row["initial_balance"], 0, 1.0)
         rt = self._restore_instance(row)
@@ -318,9 +335,13 @@ class TradingEngine:
 
         if rt.position is None and abs(target) >= 0.05:
             self._open_position(rt, target, decision, mark, candles)
-        elif rt.position is not None and abs(target) >= 0.05:
+        elif rt.position is not None:
             is_long = rt.position["side"] == "long"
-            if (target > 0) != is_long:
+            # explicit rule exit (compiled twins signal exits with target=0 + exit_side)
+            exit_side = decision.get("exit_side")
+            if exit_side in ("long", "short") and ((exit_side == "long") == is_long):
+                self._close_position(rt, "RULE_EXIT", mark=mark)
+            elif abs(target) >= 0.05 and (target > 0) != is_long:
                 self._close_position(rt, "SIGNAL_REVERSAL", force=True)
                 self._open_position(rt, target, decision, mark, candles)
 
@@ -339,12 +360,14 @@ class TradingEngine:
         from app.strategies.base import StrategyContext
 
         p = rt.strategy.indicator_periods(rt.params)
+        needs = getattr(rt.strategy, "context_needs", lambda: {"fast", "slow", "rsi", "atr"})()
+        nan = np.full(len(closes), np.nan)
         cache = StrategyContext(
             opens, highs, lows, closes, vols, times,
-            ema_fast=ta.ema(closes, p["fast"]),
-            ema_slow=ta.ema(closes, p["slow"]),
-            rsi=ta.rsi(closes, p["rsi"]),
-            atr=ta.atr(highs, lows, closes, p["atr"]),
+            ema_fast=ta.ema(closes, p["fast"]) if "fast" in needs else nan,
+            ema_slow=ta.ema(closes, p["slow"]) if "slow" in needs else nan,
+            rsi=ta.rsi(closes, p["rsi"]) if "rsi" in needs else nan,
+            atr=ta.atr(highs, lows, closes, p["atr"]) if "atr" in needs else nan,
             bar_minutes=int(rt.spec["interval_min"]),
         )
         return cache.at(i)

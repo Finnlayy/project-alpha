@@ -82,12 +82,13 @@ async function main() {
   check('repo input exists', !!repoInput);
   await act(async () => {
     const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!;
-    setter.call(repoInput, 'Finnlayy/Architect');
+    // a repo with real freqtrade strategy code, so the compiled path is exercised
+    setter.call(repoInput, 'freqtrade/freqtrade-strategies');
     repoInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   });
   await act(async () => { byText('button', 'Inspect repo')?.click(); });
   await act(async () => {
-    for (let i = 0; i < 120 && !text().includes('files scanned'); i++) {
+    for (let i = 0; i < 240 && !text().includes('files scanned'); i++) {
       await new Promise((r) => setTimeout(r, 250));
     }
   });
@@ -97,9 +98,17 @@ async function main() {
   const scanned = text().match(/(\d+) files scanned/);
   check('extraction rendered a real file count', !!scanned && Number(scanned[1]) > 0, scanned?.[1] || 'none');
   check('extraction rendered evidence locators', /Evidence — \d+ locator/.test(text()));
-  check('extraction rendered indicators', text().includes('stochastic') && text().includes('zscore'));
-  check('matched strategy flagged from source', /matched from source · score \d+/.test(text()));
-  check('params labelled as from source', text().includes('from source'));
+  const indicatorsBlock = text().match(/Indicators found([\s\S]{0,200})/)?.[1] || '';
+  check(
+    'extraction rendered indicators',
+    ['rsi', 'ema', 'sma', 'atr', 'bollinger'].some((ind) => indicatorsBlock.includes(ind)),
+    indicatorsBlock.slice(0, 60).replace(/\s+/g, ' ')
+  );
+  // ── compiled logic, not vocabulary ─────────────────────────────────────────
+  check('compiled logic block rendered', text().includes('COMPILED LOGIC'));
+  check('compiled rules shown with source locators', /LONG ENTRY/.test(text()) && /:\d+/.test(text()));
+  check('compiled indicator windows shown', /bollinger_lower\(\d+/.test(text()));
+  check('risk from source labelled', /stop=pct\(/.test(text()));
 
   // ── 2. fill in the persona ────────────────────────────────────────────────
   const setInput = async (el: any, value: string) => {
@@ -115,7 +124,7 @@ async function main() {
   const backstory = document.querySelector('textarea') as any;
 
   await setInput(nameInput, `Forge Smoke ${Date.now() % 100000}`);
-  await setInput(titleInput, 'Live jsdom twin of Finnlayy/Architect');
+  await setInput(titleInput, 'Live jsdom twin of freqtrade/freqtrade-strategies');
   await setInput(backstory, 'Created by the automated Agent Forge smoke test against the real backend.');
   await setInput(inputs.find((i) => i.getAttribute('aria-label') === 'Avatar label'), 'SM');
 
@@ -132,11 +141,14 @@ async function main() {
   const agent = created[0];
   if (agent) {
     check('agent id persisted by backend', /^forge-smoke-\d+$/.test(agent.id), agent.id);
-    check('provenance stored', agent.source_ref === 'Finnlayy/Architect', String(agent.source_ref));
+    check('provenance stored', agent.source_ref === 'freqtrade/freqtrade-strategies', String(agent.source_ref));
     check('evidence stored with the agent', Array.isArray(agent.extraction?.evidence) && agent.extraction.evidence.length > 0,
       `${agent.extraction?.evidence?.length || 0} locators`);
     check('persona fields stored', agent.title.includes('jsdom twin') && agent.avatar_label === 'SM', `${agent.title} / ${agent.avatar_label}`);
     check('not live before deploy', agent.live === false);
+    check('create payload carried a compiled program', agent.strategy_type === 'COMPILED_TWIN', String(agent.strategy_type));
+    check('program persisted with the agent', !!agent.program?.rules?.entry_long?.text, agent.program?.rules?.entry_long?.text);
+    check('program provenance recorded', (agent.program?.source?.files || []).length === 1, String(agent.program?.source?.files));
     check('deploy button now offered', !!byText('button', 'Deploy to Arena'));
 
     // ── 4. deploy ───────────────────────────────────────────────────────────
@@ -159,7 +171,12 @@ async function main() {
   const twinAgent = agents.find((a: any) => a.id === instanceId);
   check('deployed twin appears in leaderboard data', !!twinAgent, twinAgent?.id || 'missing');
   check('leaderboard shows the persona name, not the raw strategy', twinAgent?.name === agent?.name, twinAgent?.name);
-  check('leaderboard carries twin provenance', twinAgent?.persona?.source_ref === 'Finnlayy/Architect');
+  check('leaderboard carries twin provenance', twinAgent?.persona?.source_ref === 'freqtrade/freqtrade-strategies');
+  check(
+    'leaderboard twin shows its compiled rule',
+    JSON.stringify(twinAgent?.persona?.program || {}).includes('entry_long'),
+    Object.keys((twinAgent?.persona?.program || {}).rules || {}).join(',')
+  );
   const untouched = agents.filter((a: any) => a.persona === undefined);
   check('persona does not leak to unrelated agents', untouched.length >= 2, `${untouched.length} unrelated agents`);
 

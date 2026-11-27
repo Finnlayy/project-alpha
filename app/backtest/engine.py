@@ -98,12 +98,14 @@ def run_backtest(
     from app.quant import indicators as ta
 
     periods = strategy.indicator_periods(params)
+    needs = getattr(strategy, "context_needs", lambda: {"fast", "slow", "rsi", "atr"})()
+    blank = np.full(len(closes), np.nan)
     ctx_cache = StrategyContext(
         opens, highs, lows, closes, vols, times,
-        ema_fast=ta.ema(closes, periods["fast"]),
-        ema_slow=ta.ema(closes, periods["slow"]),
-        rsi=ta.rsi(closes, periods["rsi"]),
-        atr=ta.atr(highs, lows, closes, periods["atr"]),
+        ema_fast=ta.ema(closes, periods["fast"]) if "fast" in needs else blank,
+        ema_slow=ta.ema(closes, periods["slow"]) if "slow" in needs else blank,
+        rsi=ta.rsi(closes, periods["rsi"]) if "rsi" in needs else blank,
+        atr=ta.atr(highs, lows, closes, periods["atr"]) if "atr" in needs else blank,
         bar_minutes=config.bar_minutes,
     )
 
@@ -219,10 +221,49 @@ def run_backtest(
                             "take_profit_price": decision.get("take_profit"),
                         }
                         last_fill_bar = i
-            elif position is not None and abs(target) >= 0.05:
+            elif position is not None:
                 is_long = position["side"] == "long"
+                exit_side = decision.get("exit_side")
+                if exit_side in ("long", "short") and ((exit_side == "long") == is_long):
+                    # explicit rule exit: close on this bar's open, no re-entry
+                    exit_price = fill_price(opens[i], "sell" if is_long else "buy")
+                    pnl = (exit_price - position["entry_price"]) * position["amount"] * (1 if is_long else -1)
+                    fee = fee_on(exit_price * position["amount"])
+                    balance += pnl - fee
+                    position["fee_usd"] += fee
+                    trade_seq += 1
+                    trades.append(
+                        Trade(
+                            id=f"bt-{trade_seq:04d}",
+                            side=position["side"],
+                            entry_time=_iso(times[position["entry_bar"]]),
+                            exit_time=_iso(times[i]),
+                            entry_epoch=float(times[position["entry_bar"]]),
+                            exit_epoch=float(times[i]),
+                            entry_price=position["entry_price"],
+                            exit_price=exit_price,
+                            amount=position["amount"],
+                            notional_usd=position["notional_usd"],
+                            fee_usd=position["fee_usd"],
+                            funding_usd=position.get("funding_usd", 0.0),
+                            gross_pnl_usd=pnl,
+                            net_pnl_usd=pnl - fee - position.get("funding_usd", 0.0),
+                            mfe_pct=position["mfe"],
+                            mae_pct=position["mae"],
+                            bars_held=i - position["entry_bar"],
+                            exit_reason="RULE_EXIT",
+                        )
+                    )
+                    position = None
+                    continue_after_exit = True
+                else:
+                    continue_after_exit = False
+                if continue_after_exit:
+                    eq = balance
+                    equity_curve.append({"time": _iso(times[i]), "balance": round(eq, 2)})
+                    continue
                 # exit only when the signal flips to the opposite side
-                opposite = (target > 0) != is_long
+                opposite = abs(target) >= 0.05 and (target > 0) != is_long
                 if opposite:
                     exit_price = fill_price(opens[i], "sell" if is_long else "buy")
                     pnl = (exit_price - position["entry_price"]) * position["amount"] * (1 if is_long else -1)

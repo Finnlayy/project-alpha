@@ -40,6 +40,39 @@ interface Evidence {
   excerpt: string;
 }
 
+export interface CompiledRule {
+  text: string;
+  path: string;
+  line: number;
+  combines?: number;
+  ast?: Record<string, any>;
+}
+
+export interface CompiledProgram {
+  version: number;
+  kind: string;
+  source: { ref: string; commit: string; files?: string[]; candidates?: { path: string; rules: number; score: number }[] };
+  direction: 'both' | 'long_only';
+  indicators: Record<string, { fn: string; period: number; price?: string; mult?: number }>;
+  param_values: Record<string, number>;
+  param_sources?: Record<string, { path: string; line: number; kind: string }>;
+  rules: Partial<Record<'entry_long' | 'entry_short' | 'exit_long' | 'exit_short', CompiledRule>>;
+  risk: {
+    stop?: { kind: string; value: number; source?: string; path?: string; line?: number };
+    take_profit?: { kind: string; value: number; source?: string; path?: string; line?: number };
+    trailing?: { enabled: boolean; path?: string; line?: number };
+  };
+  risk_evidence?: { what: string; path: string; line: number; excerpt: string }[];
+}
+
+export interface CompiledReport {
+  compiled: boolean;
+  program: CompiledProgram | null;
+  unsupported: { path: string; line: string; condition: string; reason: string }[];
+  notes: string[];
+  gaps: string[];
+}
+
 export interface ExtractionReport {
   sourceRef?: string;
   sourceCommit?: string;
@@ -53,6 +86,7 @@ export interface ExtractionReport {
   evidence?: Evidence[];
   gaps?: string[];
   notes?: string[];
+  compiled?: CompiledReport;
 }
 
 interface Props {
@@ -83,6 +117,7 @@ export default function AgentForge({ onClose, onCreated }: Props) {
   const [backstory, setBackstory] = useState('');
   const [voice, setVoice] = useState('');
   const [strategyType, setStrategyType] = useState('EMA_TREND_RSI');
+  const [program, setProgram] = useState<CompiledProgram | null>(null);
   const [params, setParams] = useState<Record<string, number>>({});
   const [avatarLabel, setAvatarLabel] = useState('AG');
   const [color, setColor] = useState(PALETTE[0]);
@@ -125,7 +160,15 @@ export default function AgentForge({ onClose, onCreated }: Props) {
     }
     setExtraction(result);
     // prefill ONLY with what the source actually declared
-    if (result.strategyType) setStrategyType(result.strategyType);
+    const compiledProgram = result.compiled?.program ?? null;
+    setProgram(compiledProgram);
+    if (compiledProgram) {
+      setStrategyType('COMPILED_TWIN');
+    } else if (result.strategyType && STRATEGIES.includes(result.strategyType)) {
+      // only a real registry strategy may be preselected; COMPILED_TWIN without
+      // a program would be an empty promise
+      setStrategyType(result.strategyType);
+    }
     setParams(result.params || {});
     if (!name) {
       const guess = (result.sourceRef || ref).split('/').pop() || 'Twin';
@@ -145,8 +188,9 @@ export default function AgentForge({ onClose, onCreated }: Props) {
       id: agentId,
       name: name.trim(),
       title: title.trim(),
-      strategyType,
+      strategyType: program ? 'COMPILED_TWIN' : strategyType,
       strategyParams: params,
+      program: program ?? undefined,
       avatarLabel: avatarLabel.trim().toUpperCase() || 'AG',
       color,
       symbol,
@@ -369,46 +413,150 @@ export default function AgentForge({ onClose, onCreated }: Props) {
           {/* ── logic ──────────────────────────────────────────────── */}
           <section className="forge-section">
             <h3><Play size={15} /> 3 · Trading logic</h3>
-            <div className="forge-strategies">
-              {STRATEGIES.map((s) => (
-                <button
-                  key={s}
-                  className={`forge-strategy ${s === strategyType ? 'on' : ''}`}
-                  onClick={() => setStrategyType(s)}
-                >
-                  <b>{s}</b>
-                  <small>{STRATEGY_BLURB[s]}</small>
-                  {extraction?.strategyType === s && (extraction.strategyMatchScore?.[s] ?? 0) > 0 && (
-                    <span className="pill xs">matched from source · score {extraction.strategyMatchScore?.[s]}</span>
+            {program ? (
+              <div className="forge-compiled">
+                <div className="forge-compiled-head">
+                  <span className="pill ok"><Check size={12} /> COMPILED LOGIC</span>
+                  <span className="pill xs">{program.direction === 'both' ? 'long + short' : 'long only'}</span>
+                  {program.source.files?.map((f) => (
+                    <span key={f} className="pill mono xs" title={f}>{f.split('/').pop()}</span>
+                  ))}
+                </div>
+                <table className="forge-rules">
+                  <tbody>
+                    {(['entry_long', 'entry_short', 'exit_long', 'exit_short'] as const).map((side) => {
+                      const rule = program.rules[side];
+                      if (!rule) return null;
+                      return (
+                        <tr key={side}>
+                          <th>{side === 'entry_long' ? 'LONG ENTRY' : side === 'entry_short' ? 'SHORT ENTRY' : side === 'exit_long' ? 'LONG EXIT' : 'SHORT EXIT'}</th>
+                          <td><code>{rule.text}</code></td>
+                          <td className="src mono" title={rule.path}>{rule.path.split('/').pop()}:{rule.line}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                <div className="forge-compiled-meta">
+                  <div>
+                    <span>indicators</span>
+                    {Object.entries(program.indicators).map(([name, spec]) => (
+                      <code key={name} title={`${spec.fn}(${spec.period})`}>
+                        {name}={spec.fn}({spec.period}{spec.mult ? `,×${spec.mult}` : ''}{spec.price && spec.price !== 'close' ? `,${spec.price}` : ''})
+                      </code>
+                    ))}
+                  </div>
+                  {Object.keys(program.param_values).length > 0 && (
+                    <div>
+                      <span>source parameters</span>
+                      {Object.entries(program.param_values).map(([k, v]) => {
+                        const src = program.param_sources?.[k];
+                        return (
+                          <code key={k} title={src ? `${src.path}:${src.line} (${src.kind})` : undefined}>
+                            {k}={String(v)}
+                            {src && <span className="src-inline"> · {src.path.split('/').pop()}:{src.line}</span>}
+                          </code>
+                        );
+                      })}
+                    </div>
                   )}
-                  {extraction?.strategyType === s && (extraction.strategyMatchScore?.[s] ?? 0) === 0 && (
-                    <span className="pill xs warn">unverified fallback</span>
-                  )}
-                </button>
-              ))}
-            </div>
-            {paramKeys.length > 0 ? (
-              <div className="forge-params">
-                {paramKeys.map((k) => (
-                  <label key={k}>
-                    <span>{k}</span>
-                    <input
-                      type="number"
-                      step="any"
-                      value={params[k]}
-                      onChange={(e) => setParams({ ...params, [k]: Number(e.target.value) })}
-                    />
-                    <small className={extraction?.params?.[k] !== undefined ? 'from-source' : ''}>
-                      {extraction?.params?.[k] !== undefined ? 'from source' : 'your value'}
-                    </small>
-                  </label>
-                ))}
+                  <div>
+                    <span>risk from source</span>
+                    {program.risk.stop ? (
+                      <code>stop={program.risk.stop.kind}({program.risk.stop.value})</code>
+                    ) : (
+                      <code className="warn">stop=engine default 3%</code>
+                    )}
+                    {program.risk.take_profit ? (
+                      <code>target={program.risk.take_profit.kind}({program.risk.take_profit.value})</code>
+                    ) : (
+                      <code className="warn">target=1R of stop</code>
+                    )}
+                    {program.risk.trailing?.enabled && <code>trailing in source (not yet executed)</code>}
+                  </div>
+                </div>
+
+                {!!extraction?.compiled?.notes?.filter((n) => n.startsWith('skipped line')).length && (
+                  <details className="forge-notes-block">
+                    <summary>
+                      {extraction.compiled.notes.filter((n) => n.startsWith('skipped line')).length} condition(s)
+                      disabled by the source's shipped defaults
+                    </summary>
+                    <ul>
+                      {extraction.compiled.notes
+                        .filter((n) => n.startsWith('skipped line'))
+                        .slice(0, 12)
+                        .map((n, i) => <li key={i}>{n.replace('skipped line', 'line')}</li>)}
+                    </ul>
+                  </details>
+                )}
+
+                {!!extraction?.compiled?.unsupported?.length && (
+                  <details className="forge-notes-block warn">
+                    <summary>
+                      {extraction.compiled.unsupported.length} source condition(s) NOT executed
+                    </summary>
+                    <ul>
+                      {extraction.compiled.unsupported.slice(0, 12).map((u, i) => (
+                        <li key={i}>
+                          <code>{u.path.split('/').pop()}:{u.line}</code> {u.reason}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
               </div>
             ) : (
-              <p className="forge-note">
-                <CircleSlash size={13} /> No numeric defaults were found in the source, so registry defaults apply.
-                Any value you add here is <b>your</b> choice and is labelled as such.
-              </p>
+              <>
+                <div className="forge-strategies">
+                  {STRATEGIES.map((s) => (
+                    <button
+                      key={s}
+                      className={`forge-strategy ${s === strategyType ? 'on' : ''}`}
+                      onClick={() => setStrategyType(s)}
+                    >
+                      <b>{s}</b>
+                      <small>{STRATEGY_BLURB[s]}</small>
+                      {extraction?.strategyType === s && (extraction.strategyMatchScore?.[s] ?? 0) > 0 && (
+                        <span className="pill xs">matched from source · score {extraction.strategyMatchScore?.[s]}</span>
+                      )}
+                      {extraction?.strategyType === s && (extraction.strategyMatchScore?.[s] ?? 0) === 0 && (
+                        <span className="pill xs warn">unverified fallback</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+                {paramKeys.length > 0 ? (
+                  <div className="forge-params">
+                    {paramKeys.map((k) => (
+                      <label key={k}>
+                        <span>{k}</span>
+                        <input
+                          type="number"
+                          step="any"
+                          value={params[k]}
+                          onChange={(e) => setParams({ ...params, [k]: Number(e.target.value) })}
+                        />
+                        <small className={extraction?.params?.[k] !== undefined ? 'from-source' : ''}>
+                          {extraction?.params?.[k] !== undefined ? 'from source' : 'your value'}
+                        </small>
+                      </label>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="forge-note">
+                    <CircleSlash size={13} /> No numeric defaults were found in the source, so registry defaults apply.
+                    Any value you add here is <b>your</b> choice and is labelled as such.
+                  </p>
+                )}
+                {extraction && (
+                  <p className="forge-note">
+                    <ShieldQuestion size={13} /> No entry/exit condition could be compiled from this source, so the twin
+                    runs a registry strategy. That is a vocabulary match, not the source's logic — using a source that
+                    contains real strategy code gives you a compiled twin instead.
+                  </p>
+                )}
+              </>
             )}
           </section>
 

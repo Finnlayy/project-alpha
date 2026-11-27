@@ -694,6 +694,13 @@ function TwinProvenance({ persona }: { persona: NonNullable<ArenaAgent['persona'
   const ev = (persona.extraction?.evidence || []) as { label: string; path: string; line: number }[];
   const gaps = (persona.extraction?.gaps || []) as string[];
   const indicators = (persona.extraction?.indicators || []) as string[];
+  const program = persona.program as
+    | { rules?: Record<string, { text: string; path: string; line: number }>;
+        source?: { files?: string[]; ref?: string };
+        risk?: { stop?: { kind: string; value: number } } }
+    | null
+    | undefined;
+  const compiledRules = program?.rules ? Object.entries(program.rules) : [];
   return (
     <div className="arena-twin">
       <div className="arena-twin-head">
@@ -702,6 +709,24 @@ function TwinProvenance({ persona }: { persona: NonNullable<ArenaAgent['persona'
         {persona.source_commit && <span className="arena-twin-sha mono">@{persona.source_commit.slice(0, 10)}</span>}
       </div>
       {persona.title && <div className="arena-twin-title">{persona.title}</div>}
+      {compiledRules.length > 0 ? (
+        <div className="arena-twin-rules">
+          <div className="arena-twin-row">
+            <span>executes</span>
+            <b>{compiledRules.length} compiled rule{compiledRules.length === 1 ? '' : 's'} from {program?.source?.files?.[0]?.split('/').pop() || 'source'}</b>
+          </div>
+          <ul>
+            {compiledRules.map(([side, rule]) => (
+              <li key={side}>
+                <span className="side">{side.replace('_', ' ')}</span>
+                <code>{rule.text}</code>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <div className="arena-twin-row muted"><span>executes</span><b>registry strategy (evidence-only twin)</b></div>
+      )}
       {indicators.length > 0 && (
         <div className="arena-twin-row">
           <span>inherited indicators</span>

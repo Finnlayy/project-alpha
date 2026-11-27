@@ -28,6 +28,7 @@ from app.quant.hurst import hurst_dfa, hurst_regime
 from app.quant.lead_lag import cross_impact
 from app.quant.regime import classify_regime
 from app.quant.sentiment import sentiment_from_market_data
+from app.agents.rules import validate_program
 from app.strategies.registry import REGISTRY, describe_strategy_code, get_strategy
 
 router = APIRouter()
@@ -819,12 +820,26 @@ def strategies_list(request: Request):
 
 
 def _instance_to_strategy_view(i: Dict[str, Any]) -> Dict[str, Any]:
+    program = i.get("program")
+    if program:
+        # a compiled twin: show its own conditions, not a registry listing
+        from app.agents.rules import program_to_python
+
+        description = (
+            f"Compiled twin of {program['source']['ref']} — executes "
+            + " · ".join(f"{side}: {r['text']}" for side, r in (program.get("rules") or {}).items())
+        )
+        code = program_to_python(program)
+    else:
+        description = i.get("description") or get_strategy(i["strategy_type"]).description
+        code = describe_strategy_code(i["strategy_type"], i.get("params", {}))
     return {
         "id": i["id"],
         "name": i["name"],
-        "description": i.get("description") or get_strategy(i["strategy_type"]).description,
+        "description": description,
         "strategyType": i["strategy_type"],
-        "code": describe_strategy_code(i["strategy_type"], i.get("params", {})),
+        "code": code,
+        "programType": "compiled_twin" if program else "registry",
         "status": "archived" if i["status"] == "stopped" else i["status"],
         "assetPair": i["symbol"],
         "interval": i["interval_min"],
@@ -883,6 +898,7 @@ def _serialize_agent(agent: Dict[str, Any], lake) -> Dict[str, Any]:
             }
         )
     out = dict(agent)
+    out["programType"] = "compiled_twin" if agent.get("program") else "registry"
     out["instances"] = instances
     out["realizedR"] = round(total_r, 4) if closed else None
     out["closedTrades"] = closed
@@ -940,12 +956,25 @@ async def agents_create(request: Request):
         raise HTTPException(status_code=422, detail="id must be 2-41 chars: a-z, 0-9, _ or -")
 
     strategy_type = body.get("strategyType") or "EMA_TREND_RSI"
-    if strategy_type not in REGISTRY:
-        raise HTTPException(status_code=422, detail=f"unknown strategyType '{strategy_type}'. Known: {sorted(REGISTRY)}")
-
-    # params are clamped by the real strategy's declared gene space
-    strategy = get_strategy(strategy_type)
-    params = strategy.clamp_genes(body.get("strategyParams") or {})
+    program = body.get("program")
+    if program is None:
+        program = ((body.get("extraction") or {}).get("compiled") or {}).get("program")
+    if program is not None:
+        try:
+            validate_program(program)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"invalid program: {exc}")
+        strategy_type = "COMPILED_TWIN"
+        params = dict(program.get("param_values") or {})
+    else:
+        if strategy_type not in REGISTRY:
+            raise HTTPException(
+                status_code=422,
+                detail=f"unknown strategyType '{strategy_type}'. Known: {sorted(REGISTRY)} or COMPILED_TWIN with a program",
+            )
+        # params are clamped by the real strategy's declared gene space
+        strategy = get_strategy(strategy_type)
+        params = strategy.clamp_genes(body.get("strategyParams") or {})
 
     extraction = body.get("extraction") or {}
     stored = app.lake.upsert_agent(
@@ -965,6 +994,7 @@ async def agents_create(request: Request):
             "source_ref": body.get("sourceRef") or "",
             "source_commit": body.get("sourceCommit") or "",
             "extraction": extraction,
+            "program": program,
         }
     )
     return _serialize_agent(stored, app.lake)
@@ -991,7 +1021,10 @@ async def agents_update(request: Request, agent_id: str):
             else:
                 merged[key] = body[key]
 
-    rejected = [k for k in ("strategyType", "strategyParams", "sourceRef", "sourceCommit") if k in body and body[k] not in (None, "")]
+    rejected = [
+        k for k in ("strategyType", "strategyParams", "sourceRef", "sourceCommit", "program")
+        if k in body and body[k] not in (None, "")
+    ]
     stored = app.lake.upsert_agent(merged)
     out = _serialize_agent(stored, app.lake)
     if rejected:
@@ -1014,6 +1047,15 @@ async def agents_deploy(request: Request, agent_id: str):
 
     symbol = body.get("assetPair") or body.get("pair") or "BTC/USD"
     interval = int(body.get("interval") or app.settings.default_interval)
+    program = agent.get("program")
+    if program:
+        # dry-run the program on real cached candles BEFORE it trades, so a broken
+        # program is rejected instead of silently doing nothing
+        from app.agents.dryrun import dry_run_program
+
+        check = dry_run_program(app.lake, program, symbol, interval)
+        if not check["ok"]:
+            raise HTTPException(status_code=422, detail=f"program cannot run: {check['error']}")
     row = app.engine.start_instance(
         strategy_type=agent["strategy_type"],
         name=agent["name"],
@@ -1021,6 +1063,7 @@ async def agents_deploy(request: Request, agent_id: str):
         interval_min=interval,
         params=agent["strategy_params"],
         mode="paper",
+        program=program,
     )
     app.lake.link_agent_instance(agent_id, row["id"])
     return {"success": True, "instance": _instance_to_strategy_view(row), "agent": _serialize_agent(app.lake.get_agent(agent_id), app.lake)}
@@ -1298,11 +1341,25 @@ async def backtest_run(request: Request):
     strat_row = None
     if body.get("strategyId"):
         strat_row = app.lake.get_instance(body["strategyId"])
-    strategy_type = (strat_row or {}).get("strategy_type") or body.get("strategyType") or "EMA_TREND_RSI"
-    if strategy_type not in REGISTRY:
-        raise HTTPException(status_code=422, detail=f"unknown strategy type {strategy_type}")
-    strategy = get_strategy(strategy_type)
-    params = (strat_row or {}).get("params") or body.get("parameters") or strategy.default_params()
+    agent_row = app.lake.get_agent(body["agentId"]) if body.get("agentId") else None
+    strategy_type = (
+        (strat_row or {}).get("strategy_type")
+        or (agent_row or {}).get("strategy_type")
+        or body.get("strategyType")
+        or "EMA_TREND_RSI"
+    )
+    program = (strat_row or {}).get("program") or (agent_row or {}).get("program")
+    if program:
+        # backtest the twin's OWN compiled rules
+        from app.agents.compiled import CompiledTwin
+
+        strategy = CompiledTwin(program)
+        params = dict(program.get("param_values") or {})
+    else:
+        if strategy_type not in REGISTRY:
+            raise HTTPException(status_code=422, detail=f"unknown strategy type {strategy_type}")
+        strategy = get_strategy(strategy_type)
+        params = (strat_row or {}).get("params") or body.get("parameters") or strategy.default_params()
 
     cfg = BacktestConfig(
         initial_balance_usd=initial,

@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS agents (
     avatar_label VARCHAR, color VARCHAR, symbol VARCHAR,
     backstory VARCHAR, voice VARCHAR, personality_json VARCHAR,
     source_kind VARCHAR, source_ref VARCHAR, source_commit VARCHAR,
-    extraction_json VARCHAR,
+    extraction_json VARCHAR, program_json VARCHAR,
     created_at BIGINT, updated_at BIGINT, archived BOOLEAN
 );
 CREATE TABLE IF NOT EXISTS agent_instances (
@@ -85,6 +85,17 @@ CREATE TABLE IF NOT EXISTS agent_instances (
 
 
 class DataLake:
+    def _migrate(self) -> None:
+        """Additive, idempotent migrations for lakes created by older versions."""
+        def columns(table: str) -> set:
+            # DESCRIBE returns (column_name, column_type, ...) — reliable across versions
+            return {row[0] for row in self._conn.execute(f"DESCRIBE {table}").fetchall()}
+
+        if "program_json" not in columns("instances"):
+            self._conn.execute("ALTER TABLE instances ADD COLUMN program_json VARCHAR")
+        if "program_json" not in columns("agents"):
+            self._conn.execute("ALTER TABLE agents ADD COLUMN program_json VARCHAR")
+
     def __init__(self, path: str):
         self.path = path
         self._lock = threading.RLock()
@@ -92,6 +103,7 @@ class DataLake:
         for stmt in SCHEMA.strip().split(";"):
             if stmt.strip():
                 self._conn.execute(stmt)
+        self._migrate()
         self._event_seq = self._next_event_id()
 
     def close(self) -> None:
@@ -125,7 +137,7 @@ class DataLake:
     def upsert_instance(self, inst: Dict[str, Any]) -> None:
         with self._lock:
             self._conn.execute(
-                """INSERT OR REPLACE INTO instances VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT OR REPLACE INTO instances VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 [
                     inst["id"], inst.get("strategy_type", ""), inst.get("name", ""), inst.get("symbol", ""),
                     int(inst.get("interval_min") or 15), inst.get("mode", "paper"), inst.get("status", "active"),
@@ -133,6 +145,7 @@ class DataLake:
                     int(inst.get("stopped_at") or 0) or None, inst.get("stop_reason"),
                     float(inst.get("initial_balance") or 0.0), inst.get("genome_source"),
                     inst.get("description", ""),
+                    json.dumps(inst["program"]) if inst.get("program") else None,
                 ],
             )
 
@@ -159,9 +172,11 @@ class DataLake:
 
     @staticmethod
     def _row_to_instance(row) -> Dict[str, Any]:
-        cols = ("id", "strategy_type", "name", "symbol", "interval_min", "mode", "status", "params_json", "created_at", "stopped_at", "stop_reason", "initial_balance", "genome_source", "description")
+        cols = ("id", "strategy_type", "name", "symbol", "interval_min", "mode", "status", "params_json", "created_at", "stopped_at", "stop_reason", "initial_balance", "genome_source", "description", "program_json")
         d = dict(zip(cols, row))
         d["params"] = json.loads(d.pop("params_json") or "{}")
+        raw = d.pop("program_json", None)
+        d["program"] = json.loads(raw) if raw else None
         return d
 
     # ------------------------------------------------------------------- trades
@@ -264,7 +279,7 @@ class DataLake:
         "id", "name", "title", "strategy_type", "strategy_params_json",
         "avatar_label", "color", "symbol", "backstory", "voice",
         "personality_json", "source_kind", "source_ref", "source_commit",
-        "extraction_json", "created_at", "updated_at", "archived",
+        "extraction_json", "program_json", "created_at", "updated_at", "archived",
     )
 
     def _row_to_agent(self, row) -> Dict[str, Any]:
@@ -272,6 +287,8 @@ class DataLake:
         d["strategy_params"] = json.loads(d.pop("strategy_params_json") or "{}")
         d["personality"] = json.loads(d.pop("personality_json") or "{}")
         d["extraction"] = json.loads(d.pop("extraction_json") or "{}")
+        raw_program = d.pop("program_json", None)
+        d["program"] = json.loads(raw_program) if raw_program else None
         d["archived"] = bool(d.get("archived"))
         return d
 
@@ -294,6 +311,7 @@ class DataLake:
             "source_ref": agent.get("source_ref", ""),
             "source_commit": agent.get("source_commit", ""),
             "extraction_json": json.dumps(agent.get("extraction", {})),
+            "program_json": json.dumps(agent["program"]) if agent.get("program") else None,
             "created_at": existing.get("created_at") or agent.get("created_at") or now,
             "updated_at": now,
             "archived": bool(agent.get("archived", existing.get("archived", False))),

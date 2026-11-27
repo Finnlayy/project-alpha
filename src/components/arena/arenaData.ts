@@ -115,6 +115,8 @@ export interface AgentPersona {
   source_ref: string;
   source_commit: string;
   extraction: Record<string, any>;
+  program?: Record<string, any> | null;
+  programType?: string;
   instances: { id: string; status: string | null; pair: string | null; interval: number | null; trades: number }[];
   realizedR: number | null;
   closedTrades: number;

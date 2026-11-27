@@ -112,6 +112,7 @@ class Extraction:
     evidence: List[Evidence] = field(default_factory=list)
     gaps: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
+    compiled: Dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -128,6 +129,7 @@ class Extraction:
             "evidence": [e.as_dict() for e in self.evidence[:60]],
             "gaps": self.gaps,
             "notes": self.notes,
+            "compiled": self.compiled,
         }
 
 
@@ -193,7 +195,7 @@ def analyze_sources(files: Dict[str, str], source_ref: str = "", commit: str = "
         ex.notes.append("No strategy vocabulary matched — defaulting to EMA_TREND_RSI; treat twin logic as unverified.")
 
     # keep only params that the chosen strategy actually declares
-    valid_keys = set(get_strategy(ex.strategy_type).param_space)
+    valid_keys = set(get_strategy(ex.strategy_type).param_space) if ex.strategy_type in REGISTRY else set()
     dropped = [k for k in ex.params if k not in valid_keys]
     if dropped:
         ex.notes.append(f"Dropped params not declared by {ex.strategy_type}: {dropped}")
@@ -212,6 +214,27 @@ def analyze_sources(files: Dict[str, str], source_ref: str = "", commit: str = "
 
     ex.indicators.sort()
     ex.mechanisms.sort()
+
+    # --- real logic: compile the source's own entry/exit conditions -----------
+    from app.agents.rules import compile_rules
+
+    result = compile_rules(files, source_ref=source_ref, commit=commit)
+    ex.compiled = result.as_dict()
+    if result.program is not None:
+        # the compiled program IS the twin's logic; the vocabulary guess is only a fallback
+        ex.strategy_type = result.program.get("rules") and "COMPILED_TWIN" or ex.strategy_type
+        ex.notes.append("Logic compiled from source — the twin executes the source's own conditions.")
+        if result.unsupported:
+            ex.gaps.append(
+                f"{len(result.unsupported)} condition(s) in the source could not be compiled; "
+                "they are listed under compiled.unsupported and are NOT executed."
+            )
+        for skipped in result.notes:
+            if skipped.startswith("skipped line"):
+                ex.notes.append(skipped.replace("skipped line", "source line", 1))
+    else:
+        ex.gaps.extend(result.gaps)
+        ex.notes.extend(result.notes)
     return ex
 
 

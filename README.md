@@ -73,7 +73,7 @@ docker compose up --build
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest tests/ -q      # 108 tests, all deterministic
+.venv/bin/python -m pytest tests/ -q      # 133 tests, all deterministic
 npx tsc --noEmit                          # frontend type check
 bin/forge-smoke                           # Agent Forge end-to-end (needs API + dev server)
 ```
@@ -149,39 +149,81 @@ the DuckDB ledger.
 
 ### What "copying the logic" means here
 
-`POST /api/agents/extract?repo=owner/repo` walks the repository (GitHub
-contents API, ≤60 candidate files, ≤120 KB each) and extracts:
+`POST /api/agents/extract?repo=owner/repo` walks the repository (GitHub contents
+API, ≤60 candidate files, ≤120 KB each) and produces two things:
 
-- **indicators** — `atr`, `ema`, `sma`, `rsi`, `stochastic`, `vwap`, `zscore`, …
-- **mechanisms** — `stop_loss`, `take_profit`, `trailing_stop`, `position_sizing`,
-  `drawdown`, `breakout`, `mean_reversion`, `validation`, …
-- **numeric defaults** — e.g. `atr_stop_mult: 1.6`
-- **strategy match** — a scored match against the three registry strategies
+**1. Evidence (vocabulary)** — indicators, mechanisms and numeric defaults, each
+with a `path:line` locator. Anything not found is reported in `gaps`.
 
-Every mechanism carries a **file + line + excerpt** locator. Anything the
-extractor cannot find is returned in **`gaps`** and rendered as a gap in the UI —
-it is never invented. A repository with no trading vocabulary (e.g.
-`octocat/Hello-World`) returns a profile with zero evidence, a `notes` line
-saying the logic is unverified, and an `unverified fallback` badge instead of a
-"matched" badge.
+**2. A compiled rule program (real logic)** — see below. This is what the twin
+actually executes.
 
-The honest limitation: the twin maps discovered *vocabulary* onto a registry
-strategy. Two different sources can therefore collapse onto the same
-`strategyType` with different parameters. The response includes
-`strategyMatchScore` and `notes` so this is visible rather than overstated.
+### Compiled logic: the source's own conditions
 
-### Lifecycle
+`app/agents/rules.py` parses the strategy code itself, not just its words:
+
+```python
+# source (freqtrade/freqtrade-strategies → Bandtastic.py)
+if self.sell_mfi_enabled.value:
+    conditions.append(dataframe['mfi'] > self.sell_mfi.value)
+if self.sell_trigger.value == 'sell-bb_upper2':
+    conditions.append(dataframe["close"] > dataframe['bb_upperband2'])
+conditions.append(dataframe['volume'] > 0)
+dataframe.loc[reduce(lambda x, y: x & y, conditions), 'exit_long'] = 1
+```
+
+```text
+compiled exit_long: (mfi > sell_mfi and close > bb_upperband2 and volume > 0)
+  mfi            = mfi(14)                                   Bandtastic.py:88
+  bb_upperband2  = bollinger_upper(20, price=typical, ×2.0)   Bandtastic.py:106
+  sell_mfi       = 46 (IntParameter default)                  Bandtastic.py:60
+  stop           = pct(0.345)  (stoploss attribute)           Bandtastic.py:35
+  take_profit    = pct(0.162)  (minimal_roi)                  Bandtastic.py:27
+```
+
+How it works:
+
+| Stage | Module | What it does |
+| --- | --- | --- |
+| Parse | `app/agents/expr.py` | recursive-descent parser for the condition grammar shared by Python/pandas, Pine and JS: comparisons, `and`/`or`/`not`, arithmetic, `**`, `.shift(k)`, `.between(a,b)`, `crossed_above/below` |
+| Compile | `app/agents/rules.py` | finds `populate_entry_trend` / `populate_exit_trend`, `.loc[...]` writes and `if` blocks; normalises `dataframe["rsi"]`, `self.x.value`, f-string columns; resolves indicator windows, `stdev` multipliers and price sources; evaluates hyperopt **guards** against the shipped defaults (a condition behind `buy_rsi_enabled=False` is *not* executed and is reported as such); emits a JSON AST program |
+| Evaluate | `app/agents/evaluator.py` | total AST interpreter over real indicator series — no `eval`/`exec`, no filesystem or network access; crossovers are computed against the previous bar, not approximated |
+| Execute | `app/agents/compiled.py` | `CompiledTwin(Strategy)` runs the program inside the real trading engine and the real backtester |
+| Verify | `app/agents/dryrun.py` | before deploy, the program is run over cached real candles and rejected with the exact error if a series is missing |
+
+Guarantees, all covered by tests:
+
+- **One strategy per twin.** A repository normally holds many strategies; mixing
+  their conditions would produce a program that exists nowhere, so exactly one
+  file is compiled. The chosen file, the ranking of all compilable files and the
+  reason are returned in `source.files` / `source.candidates`.
+- **No parameter bleed.** If two strategies declare the same hyperopt name
+  (`sell_mfi = 46` vs `sell_mfi = 92`), the file that owns the rules wins, and
+  `param_sources` records where every number came from.
+- **Unsupported is visible.** Fragments outside the grammar are returned in
+  `compiled.unsupported` with file, line and reason, and are never executed.
+  Repositories with no compilable entry rule fall back to a registry strategy and
+  say so — that path is labelled evidence-only.
+- **The listing is generated from the AST that runs** (`program_to_python`), so
+  the code shown in the UI cannot drift from behaviour.
+
+Live end-to-end on `freqtrade/freqtrade-strategies` (60 files scanned, 10
+compilable): chose `Bandtastic.py`, compiled 2 rules, risk `pct(0.345)` /
+`pct(0.162)`, 0 unsupported fragments; created `bandtastic-twin`, deployed it,
+and the engine runs a `CompiledTwin` that closes positions with `RULE_EXIT`.
+
+### Lifecycle### Lifecycle
 
 | Step | Endpoint | Notes |
 | --- | --- | --- |
 | Inspect | `POST /api/agents/extract?repo=` | ~5–15 s; read-only, stores nothing |
-| Create | `POST /api/agents` | persona + logic + provenance, persisted in DuckDB |
+| Create | `POST /api/agents` | persona + program + provenance, persisted in DuckDB |
 | Edit | `PUT /api/agents/{id}` | persona fields only |
-| Deploy | `POST /api/agents/{id}/deploy` | `{pair, interval}` → starts a real instance |
+| Deploy | `POST /api/agents/{id}/deploy` | `{pair, interval}` → dry-runs the program on real candles, then starts a real instance |
 | Archive | `DELETE /api/agents/{id}` | stops its instances with `AGENT_ARCHIVED` |
 
 **Twin logic and provenance are immutable.** A `PUT` that tries to change
-`strategyType` / `strategyParams` / `sourceRef` / `sourceCommit` is rejected with
+`strategyType` / `strategyParams` / `program` / `sourceRef` / `sourceCommit` is rejected with
 `ignoredFields` explaining that changing logic requires a new `agent_id`. This
 keeps every twin reproducible against the commit it was read from.
 
@@ -195,7 +237,9 @@ so a persona can never smear its name/colour onto an unrelated strategy.
 ### Verifying it live
 
 ```bash
-.venv/bin/python -m pytest tests/test_agent_twins.py -q   # extractor + API contract
+.venv/bin/python -m pytest tests/test_agent_twins.py -q      # evidence extraction
+.venv/bin/python -m pytest tests/test_compiled_twins.py -q   # compiler + evaluator + backtest
+.venv/bin/python -m pytest tests/test_compiled_twin_api.py -q  # create/deploy/backtest/immutability
 bin/forge-smoke                                          # real UI against the real backend
 ```
 
@@ -284,7 +328,9 @@ app/
   strategies/           real strategy implementations + gene spaces
   execution/            M8 state, leverage, fees, churn guard, autopsy,
                         StorageUtils, QuantOrchestrator, TradingEngine
-  agents/               Agent Twin extraction (GitHub inspect → evidence + gaps)
+  agents/               Agent Twin extraction (GitHub inspect → evidence + gaps),
+                        rule compiler (expr/rules), AST evaluator, CompiledTwin,
+                        pre-deploy dry run
   storage/              DuckDB lake (candles, trades, vault, state, events, agents)
   crypto/               real WebAuthn (COSE, attestation, assertions)
   auth/                 HMAC session tokens
