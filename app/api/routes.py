@@ -470,6 +470,7 @@ async def replay_paper_execution(request: Request):
     bars = int(body.get("bars") or 320)
     seed = int(body.get("seed") or 7)
     instance_id = body.get("instanceId")
+    scratch_instance = None
 
     if instance_id:
         rt = app.engine.instances.get(instance_id)
@@ -487,8 +488,9 @@ async def replay_paper_execution(request: Request):
             interval_min=interval, params=body.get("params") or {}, mode="paper",
             genome_source=str(agent_id), program=program,
         )
-        app.engine._stop_loop(app.engine.instances[row["id"]])  # test owns the ticks
+        app.engine._stop_loop(app.engine.instances[row["id"]])  # replay owns the ticks
         rt = app.engine.instances[row["id"]]
+        scratch_instance = row["id"]
 
     rng = np.random.default_rng(seed)
     price = 30000 * np.exp(np.cumsum(rng.normal(float(body.get("drift") or -0.0006), 0.004, bars)))
@@ -500,7 +502,19 @@ async def replay_paper_execution(request: Request):
                      "open": o, "high": max(o, c) * 1.001, "low": min(o, c) * 0.999,
                      "close": c, "volume": 100.0})
     stop_after = body.get("stopAfterTrades")
-    return replay_candles(app.engine, rt, rows, stop_after_trades=int(stop_after) if stop_after else None)
+    result = replay_candles(app.engine, rt, rows, stop_after_trades=int(stop_after) if stop_after else None)
+
+    # A replay is a diagnostic, not a competitor. Unless the caller replays an
+    # existing instance, the scratch instance must not stay in the roster and
+    # must never appear on the leaderboard.
+    if scratch_instance:
+        try:
+            app.engine.stop_instance(scratch_instance, "REPLAY_DONE")
+            app.lake.set_instance_status(scratch_instance, "archived", "REPLAY_DONE")
+        except Exception as exc:  # noqa: BLE001 - never fail the diagnostic on cleanup
+            result["cleanupWarning"] = f"replay instance not archived: {exc}"
+        result["scratchInstanceArchived"] = scratch_instance
+    return result
 
 
 @router.get("/api/execution/order-tickets")
@@ -906,6 +920,97 @@ def strategies_list(request: Request):
     return out
 
 
+# ---------------------------------------------------------------------------
+# Leaderboard: active agents only, top 10. Same rule the overlay renders.
+# ---------------------------------------------------------------------------
+LEADERBOARD_LIMIT = 10
+
+
+def _leaderboard_ranked(app: AppState) -> List[Dict[str, Any]]:
+    """Running agents, ranked by realized R then PnL then win rate.
+
+    Eligibility is read from the persisted roster (one source of truth: the lake),
+    not from the in-memory engine dict — a restarted API or a stopped worker must
+    not be able to change who competes. Archived/stopped/paused rows are not
+    entries. The cut to ten happens after ranking, so #1..#10 are the real best.
+    """
+    rows: List[Dict[str, Any]] = []
+    for i in app.lake.list_instances(include_stopped=False):
+        if i.get("status") != "active":
+            continue
+        trades = [t for t in app.lake.trades_for(instance_id=i["id"], limit=10_000)]
+        net = [float(t.get("net_pnl") or 0.0) for t in trades]
+        wins = [x for x in net if x > 0]
+        r_values = [float(t.get("r_multiple") or 0.0) for t in trades
+                    if t.get("r_multiple") is not None]
+        row = _strategy_queue_row(i, trades)
+        row.update({
+            "realizedR": round(sum(r_values), 4) if trades else None,
+            "winRate": round(100.0 * len(wins) / len(net), 1) if net else 0.0,
+            "eligible": True,
+        })
+        rows.append(row)
+
+    def rank_key(r: Dict[str, Any]):
+        realized_r = r.get("realizedR")
+        return (
+            realized_r if isinstance(realized_r, (int, float)) else float("-inf"),
+            r.get("totalPnL") or 0.0,
+            r.get("winRate") or 0.0,
+            r.get("totalTrades") or 0,
+        )
+
+    rows.sort(key=rank_key, reverse=True)
+    for idx, row in enumerate(rows):
+        row["rank"] = idx + 1
+        row["onLeaderboard"] = idx < LEADERBOARD_LIMIT
+    return rows
+
+
+@router.get("/api/leaderboard/debug")
+def leaderboard_debug(request: Request):
+    """Why is an agent (not) on the board? Intended for triage, cheap to read."""
+    app = _app(request)
+    roster = app.lake.list_instances(include_stopped=True)
+    running = {r["id"]: r for r in app.engine.status()["instances"]}
+    rows = []
+    for i in roster:
+        rows.append({
+            "id": i["id"],
+            "name": i.get("name"),
+            "status": i.get("status"),
+            "engine": running.get(i["id"], {}).get("status"),
+            "eligible": i.get("status") == "active",
+            "trades": len(app.lake.trades_for(instance_id=i["id"])),
+        })
+    rows.sort(key=lambda r: (not r["eligible"], r["id"]))
+    return {
+        "roster": len(roster),
+        "eligible": sum(1 for r in rows if r["eligible"]),
+        "engineInstances": len(running),
+        "agents": rows[:50],
+    }
+
+
+@router.get("/api/leaderboard")
+def leaderboard(request: Request, limit: int = LEADERBOARD_LIMIT):
+    """Top-N active agents. Non-active rows are reported, never ranked."""
+    app = _app(request)
+    ranked = _leaderboard_ranked(app)
+    total_active = sum(1 for i in app.lake.list_instances(include_stopped=False)
+                       if i.get("status") == "active")
+    cap = max(0, min(int(limit or LEADERBOARD_LIMIT), 100))
+    return {
+        "agents": ranked[:cap],
+        "limit": cap,
+        "activeCount": total_active,
+        "eligibleCount": len(ranked),
+        "excludedCount": max(0, total_active - len(ranked)),
+        "truncated": len(ranked) > cap,
+        "rankedBy": "realizedR -> totalPnL -> winRate -> totalTrades",
+    }
+
+
 def _instance_to_strategy_view(i: Dict[str, Any]) -> Dict[str, Any]:
     program = i.get("program")
     if program:
@@ -1210,6 +1315,9 @@ def strategies_delete(request: Request, sid: str):
 def strategies_archive(request: Request, sid: str):
     app = _app(request)
     app.engine.stop_instance(sid, "ARCHIVED")
+    # stop_instance leaves the row as `stopped`; archiving must be persisted or
+    # the agent comes back to life on the next boot
+    app.lake.set_instance_status(sid, "archived", "ARCHIVED")
     return _instance_to_strategy_view(app.lake.get_instance(sid) or {})
 
 

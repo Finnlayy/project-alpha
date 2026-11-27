@@ -73,7 +73,7 @@ docker compose up --build
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest tests/ -q      # 149 tests, all deterministic
+.venv/bin/python -m pytest tests/ -q      # 160 tests, all deterministic
 npx tsc --noEmit                          # frontend type check
 bin/forge-smoke                           # Agent Forge end-to-end (needs API + dev server)
 ```
@@ -119,10 +119,21 @@ See [`mcp-server/README.md`](mcp-server/README.md) for full details and Claude D
 
 The default view is the **Battle Arena**: a broadcast-style overlay that maps
 the six-bot trading-battle layout onto real Alpha telemetry. Every registered
-strategy instance is one **agent** — there are no pre-seeded or fake bots.
+strategy instance is a **candidate agent** — there are no pre-seeded or fake bots.
 
-- **Leaderboard** ranks agents by realized R from closed DuckDB ledger trades
-  (with USD P&L, win rate and M8 state). Click an agent to inspect it.
+- **Leaderboard** shows **active agents only, top 10**. Archived, stopped, paused
+  and error rows are not entries: a retired worker or a replay diagnostic can
+  never outrank a running agent. Ranking is realized R from closed DuckDB ledger
+  trades, then USD P&L, then win rate, then trade count — the cut to ten happens
+  *after* ranking, so #1..#10 are genuinely the best active agents. The same rule
+  is enforced in two places, so neither can drift:
+  - frontend: `leaderboardAgents()` / `LEADERBOARD_LIMIT` in
+    `src/components/arena/arenaData.ts`;
+  - backend: `GET /api/leaderboard` (`limit` defaults to 10;
+    `truncated` says whether the cut was applied, `GET /api/leaderboard/debug`
+    explains any exclusion).
+  The full roster stays reachable via `GET /api/strategies`, so nothing is hidden
+  — it is simply not on the board. Click an agent to inspect it.
 - **Chart** draws authentic Kraken OHLC candles (SSE-updated) with the selected
   agent's real stop / target / entry levels and floating R derived from the
   open paper position's initial risk.

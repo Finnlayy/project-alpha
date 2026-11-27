@@ -7,7 +7,8 @@ import {
 import { safeMutation } from '../../lib/api';
 import {
   ArenaAgent, ArenaAnswer, ArenaSnapshot, ArenaTrade, askAgent, asianOpenCountdown,
-  buildAgents, fastestTakeProfit, fetchArenaCore, fetchArenaMarket, fetchArenaQuant, formatClock,
+  LEADERBOARD_LIMIT, buildAgents, fastestTakeProfit, fetchArenaCore, fetchArenaMarket, fetchArenaQuant,
+  formatClock, isLeaderboardEligible, leaderboardAgents,
   formatR, formatUSD, sessionLabel,
 } from './arenaData';
 import ArenaChart from './ArenaChart';
@@ -175,11 +176,23 @@ export default function ArenaOverlay({ onOpenOrchestrator, onNavigate }: Props) 
     }));
   }, [snapshot.strategies, snapshot.queue, snapshot.workers, snapshot.trades, snapshot.personas]);
 
+  // `agents` is the whole running roster; `board` is what the leaderboard shows:
+  // active entries only, best first, top 10. Non-eligible agents still exist for
+  // the chart/exposure views, they just do not compete on the board.
   const agents = snapshot.agents;
+  const board = useMemo(() => leaderboardAgents(agents), [agents]);
+  // three different things, kept apart: how many are competing, how many were
+  // cut by the top-10 rule, and how many are simply not running
+  const competing = useMemo(() => agents.filter(isLeaderboardEligible).length, [agents]);
+  const belowTheCut = Math.max(0, competing - board.length);
+  const notRunning = agents.length - competing;
+
   useEffect(() => {
     if (!agents.length) return;
-    if (!selectedId || !agents.some((a) => a.id === selectedId)) setSelectedId(agents[0].id);
-  }, [agents, selectedId]);
+    // selection follows the board so the chart opens on the #1 agent
+    const pool = board.length ? board : agents;
+    if (!selectedId || !pool.some((a) => a.id === selectedId)) setSelectedId(pool[0].id);
+  }, [agents, board, selectedId]);
 
   const selected = agents.find((a) => a.id === selectedId) || agents[0] || null;
   const pair = selected?.pair || snapshot.tickers[0]?.pair || snapshot.init?.symbols?.[0] || 'BTC/USD';
@@ -421,7 +434,7 @@ export default function ArenaOverlay({ onOpenOrchestrator, onNavigate }: Props) 
             <span className="arena-title-note">{oldestDays !== null ? `After ${oldestDays} days` : 'Since launch'}</span>
           </div>
           <div className="arena-leader-list">
-            {agents.map((agent, i) => (
+            {board.map((agent, i) => (
               <button
                 key={agent.id}
                 className={`arena-agent-row ${selected?.id === agent.id ? 'is-selected' : ''}`}
@@ -450,16 +463,18 @@ export default function ArenaOverlay({ onOpenOrchestrator, onNavigate }: Props) 
                 </div>
               </button>
             ))}
-            {!agents.length && (
+            {!board.length && (
               <div className="arena-empty">
                 <AlertCircle size={18} />
-                <p>No strategy agents are registered yet.</p>
+                <p>{agents.length ? 'No agent is running right now — the board only ranks active agents.' : 'No strategy agents are registered yet.'}</p>
                 <button onClick={onOpenOrchestrator}>Open Orchestrator <ArrowUpRight size={12} /></button>
               </div>
             )}
           </div>
           <div className="arena-leader-foot">
-            <Cpu size={10} /> {snapshot.init?.activeStrategiesCount ?? agents.filter((a) => a.status === 'active').length} active · {snapshot.init?.lake_status || 'lake unknown'} · updates every 6s
+            <Cpu size={10} /> top {Math.min(board.length, LEADERBOARD_LIMIT)} of {competing} active
+            {belowTheCut > 0 ? ` · ${belowTheCut} below the cut` : ''}
+            {notRunning > 0 ? ` · ${notRunning} not running` : ''} · {snapshot.init?.lake_status || 'lake unknown'}
             <button className="arena-recruit" onClick={() => setForgeOpen(true)}>
               <Sparkles size={10} /> Recruit a twin
             </button>

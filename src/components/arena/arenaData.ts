@@ -123,6 +123,40 @@ export interface AgentPersona {
   live: boolean;
 }
 
+/** Only running agents compete. Archived/stopped/paused rows are not entries. */
+export function isLeaderboardEligible(agent: ArenaAgent): boolean {
+  if (agent.status !== 'active') return false;
+  if (agent.state === 'PAUSED' || agent.state === 'ARCHIVED') return false;
+  return true;
+}
+
+/** How many agents the arena shows. Everything beyond this is not on the board. */
+export const LEADERBOARD_LIMIT = 10;
+
+/**
+ * The leaderboard: active agents only, best first, top 10.
+ *
+ * `buildAgents` returns the whole roster (it also feeds the chart, the exposure
+ * list and the worker selection), so the cut happens here instead of in the view
+ * — one rule, one place, and it can be tested without mounting React.
+ */
+export function leaderboardAgents(agents: ArenaAgent[], limit = LEADERBOARD_LIMIT): ArenaAgent[] {
+  return agents
+    .filter(isLeaderboardEligible)
+    .sort(compareForLeaderboard)
+    .slice(0, Math.max(0, limit));
+}
+
+/** Ranked by realized R, then PnL, then win rate. Never by name luck. */
+export function compareForLeaderboard(a: ArenaAgent, b: ArenaAgent): number {
+  const ar = typeof a.realizedR === 'number' && Number.isFinite(a.realizedR) ? a.realizedR : -Infinity;
+  const br = typeof b.realizedR === 'number' && Number.isFinite(b.realizedR) ? b.realizedR : -Infinity;
+  if (br !== ar) return br - ar;
+  if (b.totalPnL !== a.totalPnL) return b.totalPnL - a.totalPnL;
+  if (b.winRate !== a.winRate) return b.winRate - a.winRate;
+  return b.totalTrades - a.totalTrades;
+}
+
 export interface ArenaAgent {
   id: string;
   name: string;
@@ -308,7 +342,8 @@ export function buildAgents(
     };
   });
 
-  return agents.sort((a, b) => (b.realizedR ?? -Infinity) - (a.realizedR ?? -Infinity) || b.totalPnL - a.totalPnL);
+  // Whole roster, ranked. The leaderboard itself is cut by leaderboardAgents().
+  return agents.sort(compareForLeaderboard);
 }
 
 export interface ArenaSnapshot {
