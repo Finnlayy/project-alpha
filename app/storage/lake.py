@@ -262,6 +262,26 @@ class DataLake:
             ).fetchall()
         return [r[0] for r in rows]
 
+    def delete_instance(self, instance_id: str) -> bool:
+        """Remove an instance and everything scoped to it.
+
+        `DELETE /api/strategies/{id}` used to only stop the in-memory engine
+        instance, so the row (and its trades, state, ticket history and agent
+        links) came back on the next list/restart — a delete that silently
+        undeletes is worse than no delete at all.
+
+        Trade history is deleted with it: an instance's ledger has no meaning
+        once the instance it belongs to is gone, and leaving orphan rows would
+        let a dead strategy keep feeding portfolio-wide aggregates.
+        """
+        if not self.get_instance(instance_id):
+            return False
+        with self._lock:
+            for table in ("trades", "order_tickets", "state_machine", "agent_instances"):
+                self._conn.execute(f"DELETE FROM {table} WHERE instance_id = ?", [instance_id])
+            self._conn.execute("DELETE FROM instances WHERE id = ?", [instance_id])
+        return True
+
     def set_instance_status(self, instance_id: str, status: str, stop_reason: Optional[str] = None) -> None:
         stopped_at = int(time.time() * 1000) if status == "stopped" else None
         with self._lock:

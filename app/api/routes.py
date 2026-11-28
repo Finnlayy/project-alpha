@@ -1352,9 +1352,16 @@ async def strategies_update(request: Request, sid: str):
 
 @router.delete("/api/strategies/{sid}")
 def strategies_delete(request: Request, sid: str):
+    """Stop the instance *and* purge it from the lake.
+
+    Stopping alone left the row in `instances`, so the agent reappeared on the
+    next `/api/strategies` call (and after a restart) despite a 200 response.
+    """
     app = _app(request)
     app.engine.stop_instance(sid, "DELETED")
-    return {"success": True}
+    purged = app.lake.delete_instance(sid)
+    app.engine.instances.pop(sid, None)
+    return {"success": True, "deleted": purged, "id": sid}
 
 
 @router.post("/api/strategies/{sid}/archive")
@@ -1364,7 +1371,9 @@ def strategies_archive(request: Request, sid: str):
     # stop_instance leaves the row as `stopped`; archiving must be persisted or
     # the agent comes back to life on the next boot
     app.lake.set_instance_status(sid, "archived", "ARCHIVED")
-    return _instance_to_strategy_view(app.lake.get_instance(sid) or {})
+    # the client reads `data.strategy`; returning the bare view made archiving
+    # write `undefined` into the roster until the next full refetch
+    return {"success": True, "strategy": _instance_to_strategy_view(app.lake.get_instance(sid) or {})}
 
 
 @router.post("/api/strategies/{sid}/restore")
@@ -1373,7 +1382,12 @@ def strategies_restore(request: Request, sid: str):
     row = app.lake.get_instance(sid)
     if not row:
         raise HTTPException(status_code=404, detail="instance not found")
-    return app.engine.toggle_instance(sid)
+    result = app.engine.toggle_instance(sid)
+    return {
+        "success": True,
+        "result": result,
+        "strategy": _instance_to_strategy_view(app.lake.get_instance(sid) or row),
+    }
 
 
 # --------------------------------------------------------------------- logs

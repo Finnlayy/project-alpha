@@ -347,6 +347,12 @@ def replay_candles(trading_engine: Any, rt: Any, rows: List[Dict[str, Any]],
         verdict = "WARN"
     if blocked:
         verdict = "FAIL"
+    # A WARN with no explanation is a dead end for whoever reads it: the usual
+    # cause is a legitimate rejection (e.g. a short signal on a spot pair), not
+    # a broken engine. Say which one it was.
+    reason = None
+    if not tickets:
+        reason = rt.last_error or "no entry signal fired on these bars (not a failure)"
     return {
         "verdict": verdict,
         "instanceId": rt.spec["id"],
@@ -361,6 +367,7 @@ def replay_candles(trading_engine: Any, rt: Any, rows: List[Dict[str, Any]],
         "wouldSign": tickets[0]["wireParams"] if tickets else None,
         "ticketActions": [t["action"] for t in tickets[:6]],
         "lastError": rt.last_error,
+        "reason": reason,
     }
 
 
