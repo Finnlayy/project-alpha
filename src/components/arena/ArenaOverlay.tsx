@@ -17,23 +17,7 @@ import './arena.css';
 
 interface Props {
   onOpenOrchestrator: () => void;
-  onNavigate: (page: string) => void;
 }
-
-const ALPHA_VIEWS = [
-  ['overview', 'Overview'],
-  ['health', 'System Health'],
-  ['regime', 'Regimes & DFA'],
-  ['execution', 'M8 Execution'],
-  ['academy', 'Academy & Drills'],
-  ['orchestrator', 'Orchestrator'],
-  ['swarm', 'Worker Swarm'],
-  ['backtesting', 'Backtesting'],
-  ['genetic', 'Genetic Optimizer'],
-  ['queues', 'Queue Matrices'],
-  ['ledgers', 'Kraken Ledgers'],
-  ['datalake', 'Data Lake'],
-];
 
 const EMPTY: ArenaSnapshot = {
   strategies: [],
@@ -132,7 +116,7 @@ function MiniReplay({ agent, candles }: { agent: ArenaAgent | null; candles: Are
   );
 }
 
-export default function ArenaOverlay({ onOpenOrchestrator, onNavigate }: Props) {
+export default function ArenaOverlay({ onOpenOrchestrator }: Props) {
   const [snapshot, setSnapshot] = useState<ArenaSnapshot>(EMPTY);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [intervalOverride, setIntervalOverride] = useState<number | null>(null);
@@ -693,13 +677,8 @@ export default function ArenaOverlay({ onOpenOrchestrator, onNavigate }: Props) 
         <span><Activity size={11} /> WS {snapshot.connected ? 'STREAMING' : 'OFFLINE'} · OHLC source: {snapshot.candleSource || 'unavailable'}</span>
         <span><TrendingUp size={11} /> {realizedR !== null ? `${formatR(realizedR)} realized` : 'no realized R yet'} · <TrendingDown size={11} /> {floatingR !== null ? `${formatR(floatingR)} floating` : 'no open R'}</span>
         <span><Clock3 size={11} /> last sync {snapshot.lastUpdate ? formatClock(snapshot.lastUpdate, true) : '—'} UTC</span>
-        <label className="arena-view-switch">
-          ALPHA VIEWS
-          <select value="arena" onChange={(e) => onNavigate(e.target.value)} aria-label="Switch Alpha view">
-            <option value="arena">Battle Arena</option>
-            {ALPHA_VIEWS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-          </select>
-        </label>
+        {/* Navigation lives in the persistent header now. A hidden <select> in a
+            footer was the only exit from this full-screen view — a trap. */}
       </div>
 
       {forgeOpen && (

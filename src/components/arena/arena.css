@@ -347,8 +347,6 @@
 
 .arena-footer { flex: 0 0 auto; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 2px 4px; color: #6c7783; font-size: 8px; }
 .arena-footer span { display: flex; align-items: center; gap: 4px; }
-.arena-view-switch { display: flex; align-items: center; gap: 5px; color: #8b96a3; }
-.arena-view-switch select { background: #11161c; color: #a5f3d0; border: 1px solid #2d3b44; border-radius: 3px; padding: 2px 4px; font: inherit; font-size: 8px; outline: none; }
 
 /* ------------------------------------------------------------ responsive */
 @media (max-width: 1280px) {

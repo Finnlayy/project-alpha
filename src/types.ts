@@ -40,6 +40,12 @@ export function formatTimeframe(intervalMinutesOrSecs?: number | null): string {
   return `${num}m`;
 }
 
+/** Every top-level view the shell can render. Single source of truth for nav. */
+export type AlphaPage =
+  | 'arena' | 'overview' | 'health' | 'regime' | 'execution' | 'academy'
+  | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues'
+  | 'ledgers' | 'datalake';
+
 export interface MarketTicker {
   pair: string;
   price: number;
