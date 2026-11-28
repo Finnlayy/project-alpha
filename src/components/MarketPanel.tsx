@@ -319,6 +319,11 @@ export default function MarketPanel({ tickers, orders, portfolioHistory, onReset
   }, [tickers]);
 
   // Filter orders for the selected pair and execution queue
+  // A missing number must never take the page down: `undefined.toLocaleString()`
+  // throws, and without an error boundary React unmounts the entire app.
+  const fmtPrice = (v: any) =>
+    typeof v === 'number' && Number.isFinite(v) ? v.toLocaleString() : '--';
+
   const pairOrders = useMemo(() => {
     return orders.filter(o => {
       if (o.pair !== selectedPair) return false;
@@ -448,10 +453,12 @@ export default function MarketPanel({ tickers, orders, portfolioHistory, onReset
 
                 <div className="mt-1">
                   <span className="text-xs font-mono font-bold text-white tracking-tight">
-                    ${ticker.price.toLocaleString(undefined, { 
-                      minimumFractionDigits: ticker.pair.includes('XRP') ? 4 : 2,
-                      maximumFractionDigits: ticker.pair.includes('XRP') ? 4 : 2
-                    })}
+                    ${typeof ticker.price === 'number' && Number.isFinite(ticker.price)
+                      ? ticker.price.toLocaleString(undefined, {
+                          minimumFractionDigits: ticker.pair.includes('XRP') ? 4 : 2,
+                          maximumFractionDigits: ticker.pair.includes('XRP') ? 4 : 2,
+                        })
+                      : '--'}
                   </span>
                   <div className="flex justify-between items-center text-[8px] font-mono text-zinc-500 mt-0.5">
                     <span>Vol: {ticker.volume > 1000 ? `${(ticker.volume / 1000).toFixed(1)}k` : ticker.volume}</span>
@@ -708,7 +715,7 @@ export default function MarketPanel({ tickers, orders, portfolioHistory, onReset
 
                           <div className="flex justify-between items-center text-zinc-200">
                             <span className="text-zinc-400">Price:</span>
-                            <span className="font-bold text-sky-400">${point.price?.toLocaleString()}</span>
+                            <span className="font-bold text-sky-400">${fmtPrice(point.price)}</span>
                           </div>
 
                           {point.high !== undefined && (
@@ -896,7 +903,7 @@ export default function MarketPanel({ tickers, orders, portfolioHistory, onReset
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
                   <div>
                     <span className="text-zinc-500 block text-[9px] uppercase">Execution Price</span>
-                    <span className="font-bold text-white">${activeSelectedOrder.price.toLocaleString()}</span>
+                    <span className="font-bold text-white">${fmtPrice(activeSelectedOrder.price)}</span>
                   </div>
                   <div>
                     <span className="text-zinc-500 block text-[9px] uppercase">Order Amount</span>
@@ -904,7 +911,7 @@ export default function MarketPanel({ tickers, orders, portfolioHistory, onReset
                   </div>
                   <div>
                     <span className="text-zinc-500 block text-[9px] uppercase">USD Volume</span>
-                    <span className="font-bold text-emerald-400">${activeSelectedOrder.total.toLocaleString()}</span>
+                    <span className="font-bold text-emerald-400">${fmtPrice(activeSelectedOrder.total)}</span>
                   </div>
                   <div>
                     <span className="text-zinc-500 block text-[9px] uppercase">Strategy</span>
@@ -1033,12 +1040,12 @@ export default function MarketPanel({ tickers, orders, portfolioHistory, onReset
 
                   <div className="flex justify-between items-baseline">
                     <span className="text-zinc-300 font-semibold">{order.amount} {order.pair.split('/')[0]}</span>
-                    <span className="text-zinc-400">@ ${order.price.toLocaleString()}</span>
+                    <span className="text-zinc-400">@ ${fmtPrice(order.price)}</span>
                   </div>
 
                   <div className="flex justify-between items-center text-[10px] text-zinc-500 mt-1 border-t border-zinc-900/90 pt-1">
                     <span className="truncate max-w-[180px]">{order.strategyName}</span>
-                    <span className="text-zinc-400 font-medium">${order.total.toLocaleString()} USD</span>
+                    <span className="text-zinc-400 font-medium">${fmtPrice(order.total)} USD</span>
                   </div>
                 </div>
               );

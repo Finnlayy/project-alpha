@@ -13,6 +13,7 @@ import { TradingStrategy, MarketTicker, ExecutionLog, TradeOrder, RunnerMetrics,
 import { getLedgerCurrency, getCurrencySymbol } from "./lib/symbolNormalizer";
 import { safeFetchJson, DashboardInitResponse, KrakenStatusResponse, normalizeQueueMatrix } from "./lib/api";
 import MetricsPanel from "./components/MetricsPanel";
+import ErrorBoundary from "./components/ErrorBoundary";
 import TerminalPanel from "./components/TerminalPanel";
 import StrategyEditor from "./components/StrategyEditor";
 import AIReviewer from "./components/AIReviewer";
@@ -701,6 +702,7 @@ export default function App() {
 
       {/* 2. Main Body Content Switcher with Animation */}
       <main className={`flex-1 overflow-y-auto ${activePage === 'arena' ? 'p-0' : 'p-5 sm:p-6'}`}>
+        <ErrorBoundary key={activePage} label={activePage}>
         <AnimatePresence mode="wait">
           {activePage === 'arena' ? (
             <ArenaOverlay
@@ -1596,6 +1598,7 @@ export default function App() {
             </motion.div>
           )}
         </AnimatePresence>
+        </ErrorBoundary>
       </main>
 
       {/* Global Kraken Dual API Architecture Modal */}

@@ -409,16 +409,27 @@ export const DataLakePanel: React.FC<DataLakePanelProps> = ({
               {summary?.symbols && summary.symbols.length > 0 ? (
                 <div className="space-y-2">
                   {summary.symbols.map((sym: any, idx: number) => {
-                    const symbolName = typeof sym === 'string' ? sym : sym?.symbol || 'BTC/USD';
-                    const rowsCount = typeof sym === 'object' && typeof sym?.rows === 'number' ? sym.rows : 2130000;
-                    const startTime = typeof sym === 'object' && sym?.start_time ? sym.start_time.substring(0, 19) : '2026-01-01 00:00:00';
-                    const endTime = typeof sym === 'object' && sym?.end_time ? sym.end_time.substring(0, 19) : '2026-09-07 23:00:00';
-                    const avgPrice = typeof sym === 'object' && typeof sym?.avg_price === 'number'
-                      ? sym.avg_price
-                      : (symbolName.startsWith('BTC') ? 64280 : symbolName.startsWith('ETH') ? 3480 : symbolName.startsWith('SOL') ? 142 : 0.58);
-                    const totalVolume = typeof sym === 'object' && typeof sym?.total_volume === 'number'
-                      ? sym.total_volume
-                      : (symbolName.startsWith('BTC') ? 842000000 : 120000000);
+                    const symbolName = typeof sym === 'string' ? sym : sym?.symbol || '—';
+                    const rowsCount = typeof sym === 'object' && typeof sym?.rows === 'number' ? sym.rows : null;
+                    // The API sends epoch SECONDS; this used to call .substring()
+                    // on them and threw, taking the whole page down with no
+                    // boundary in place. Missing values are shown as unknown —
+                    // the previous hardcoded dates/prices were invented data.
+                    const timeLabel = (v: any) => {
+                      if (typeof v === 'number' && Number.isFinite(v)) {
+                        return new Date(v * 1000).toISOString().replace('T', ' ').slice(0, 19);
+                      }
+                      if (typeof v === 'string' && v.length >= 10) return v.slice(0, 19).replace('T', ' ');
+                      return null;
+                    };
+                    const startTime = timeLabel((sym as any)?.start_time);
+                    const endTime = timeLabel((sym as any)?.end_time);
+                    const avgPrice = typeof sym === 'object' && typeof (sym as any)?.avg_price === 'number'
+                      ? (sym as any).avg_price
+                      : null;
+                    const totalVolume = typeof sym === 'object' && typeof (sym as any)?.total_volume === 'number'
+                      ? (sym as any).total_volume
+                      : null;
 
                     return (
                       <div
@@ -429,22 +440,22 @@ export const DataLakePanel: React.FC<DataLakePanelProps> = ({
                           <div className="flex items-center space-x-2">
                             <span className="font-bold text-emerald-300">{symbolName}</span>
                             <span className="text-[10px] px-1.5 py-0.2 bg-zinc-800 text-zinc-300 rounded">
-                              {rowsCount.toLocaleString()} candles
+                              {rowsCount === null ? 'row count unknown' : `${rowsCount.toLocaleString()} candles`}
                             </span>
                           </div>
                           <div className="text-[10px] text-zinc-500">
-                            {startTime} → {endTime}
+                            {startTime && endTime ? `${startTime} → ${endTime}` : 'time range unavailable'}
                           </div>
                         </div>
 
                         <div className="flex items-center space-x-4 text-zinc-400 text-[11px]">
                           <div>
                             <span className="text-zinc-500 text-[10px] block">Avg Price</span>
-                            <span className="text-white font-bold">${avgPrice.toLocaleString()}</span>
+                            <span className="text-white font-bold">{avgPrice === null ? '—' : `$${avgPrice.toLocaleString()}`}</span>
                           </div>
                           <div>
                             <span className="text-zinc-500 text-[10px] block">Volume</span>
-                            <span className="text-zinc-200">${totalVolume.toLocaleString()}</span>
+                            <span className="text-zinc-200">{totalVolume === null ? '—' : `$${totalVolume.toLocaleString()}`}</span>
                           </div>
                           <button
                             onClick={() => {
@@ -462,7 +473,7 @@ export const DataLakePanel: React.FC<DataLakePanelProps> = ({
                 </div>
               ) : (
                 <div className="text-center py-8 text-zinc-500 text-xs font-mono">
-                  No partitions found. Ingest synthetic or historical OHLCV data using the panel on the right.
+                  No partitions yet. Import a real OHLC capture (bin/import-ohlc) or sync the lake — this panel never fabricates rows.
                 </div>
               )}
             </div>

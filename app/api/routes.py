@@ -1417,11 +1417,47 @@ def logs(request: Request):
             "activeLedgerMode": app.settings.execution_mode,
             "hasCredentials": _credentials_status(app)["hasCredentials"],
         },
-        "orders": app.lake.trades_for(limit=100)[::-1],
+        "orders": [_trade_as_order(t) for t in app.lake.trades_for(limit=100)[::-1]],
         "balances": {},
         "strategyPnL": _strategy_pnl(app),
     }
     return out
+
+
+def _trade_as_order(t: Dict[str, Any]) -> Dict[str, Any]:
+    """Project a ledger trade onto the `TradeOrder` shape the UI consumes.
+
+    `/api/logs` used to return `trades_for(...)` verbatim: snake_case rows with
+    entry_price/exit_price and no `price`, `type` or `total`. The client types
+    those as TradeOrder and renders `${order.price.toLocaleString()}`, and
+    `${undefined.toLocaleString()}` throws — which, with no error boundary,
+    unmounted the whole React tree the moment the Overview page opened with any
+    trade in the lake. Projecting here keeps one contract for every consumer.
+    """
+    side = (t.get("side") or "long").lower()
+    entry = t.get("entry_price")
+    exit_ = t.get("exit_price")
+    amount = t.get("amount") or 0.0
+    # An exit is what the ledger actually records: show the closing fill.
+    price = exit_ if exit_ not in (None, 0) else entry
+    return {
+        "id": t.get("id"),
+        "strategyId": t.get("instance_id"),
+        "strategyName": t.get("strategy_id"),
+        "timestamp": t.get("exit_time") or t.get("entry_time"),
+        "type": "buy" if side in ("long", "buy") else "sell",
+        "side": side,
+        "price": price,
+        "entryPrice": entry,
+        "exitPrice": exit_,
+        "amount": amount,
+        "total": t.get("notional_usd") or (price or 0.0) * (amount or 0.0),
+        "pair": t.get("pair"),
+        "status": "filled",
+        "executionMode": t.get("mode"),
+        "pnl": t.get("net_pnl"),
+        "rMultiple": t.get("r_multiple"),
+    }
 
 
 def _strategy_pnl(app: AppState) -> List[Dict[str, Any]]:
@@ -1489,7 +1525,8 @@ def queue_matrices(request: Request):
             "worstTradeUSD": round(min(net), 2) if net else 0.0,
             "activeWorkers": len([i for i in insts if i["status"] == "active"]),
             "strategies": [_strategy_queue_row(i, trades) for i in insts],
-            "allTimeTrades": trades[-100:][::-1],
+            # same projection as /api/logs: the UI renders price/total/type
+            "allTimeTrades": [_trade_as_order(t) for t in trades[-100:][::-1]],
             "pnlTrajectory": [
                 {"tradeIndex": n + 1, "time": t["exit_time"][:16].replace("T", " "), "tradePnL": round(t["net_pnl"], 2), "cumPnL": round(sum(x["net_pnl"] for x in trades[: n + 1]), 2), "pair": t["pair"], "type": t["side"], "strategyName": t["strategy_id"]}
                 for n, t in enumerate(trades[-200:])
