@@ -18,6 +18,19 @@ from app.storage.lake import DataLake
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
 
+def _looks_synthetic(rows: list, interval_min: int) -> bool:
+    """True when row spacing rules out a genuine series for this interval."""
+    if len(rows) < 10:
+        return False
+    times = [int(r.get("time") or r.get("ts") or 0) for r in rows]
+    deltas = [(b - a) for a, b in zip(times, times[1:]) if b > a]
+    if not deltas:
+        return True
+    expected = interval_min * 60
+    matching = sum(1 for d in deltas if abs(d - expected) <= max(1, expected * 0.02))
+    return matching / len(deltas) < 0.5
+
+
 class AppState:
     def __init__(self):
         self.settings: Settings = load_settings()
@@ -67,6 +80,17 @@ class AppState:
             return result.candles[-limit:], f"{result.provider} (live)"
         cached = self.lake.fetch_candles(symbol, interval_min, limit=limit)
         if cached:
+            # Say what the lake actually holds. Observed bar spacing that does
+            # not match the requested interval means these bars were not a real
+            # OHLC series (e.g. rows written by an offline replay or a seed
+            # script); calling that a "stale cache" of live data would be a lie
+            # the moment someone charts it.
+            irregular = _looks_synthetic(cached, interval_min)
+            if irregular:
+                return cached, (
+                    "lake cache (bars are NOT a real OHLC series: observed spacing "
+                    f"does not match {interval_min}m — offline replay/seed data)"
+                )
             return cached, "lake cache (stale — all live providers unreachable)"
         return [], "unavailable (no live provider and lake empty)"
 

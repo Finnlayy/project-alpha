@@ -327,13 +327,19 @@ class TradingEngine:
         if len(candles) < max(60, rt.strategy.min_bars):
             rt.waiting = True
             rt.last_error = f"insufficient data ({len(candles)} bars)"
+            # Without this the UI showed an agent sitting at "0 trades" with no
+            # explanation: a worker starved of candles was indistinguishable
+            # from one that was evaluating and simply finding no setup.
+            self._emit_blocked(rt, f"waiting for data ({len(candles)} bars, needs {max(60, rt.strategy.min_bars)})")
             return
         rt.waiting = False
+        rt._blocked_reason = None
 
         mark = self._mark(rt, candles)
         if not mark:
             rt.waiting = True
             rt.last_error = "no live mark available"
+            self._emit_blocked(rt, "no live mark available")
             return
         rt.last_mark = mark
         rt.last_tick = time.time()
@@ -361,6 +367,13 @@ class TradingEngine:
             elif abs(target) >= 0.05 and (target > 0) != is_long:
                 self._close_position(rt, "SIGNAL_REVERSAL", force=True)
                 self._open_position(rt, target, decision, mark, candles)
+
+    def _emit_blocked(self, rt: InstanceRuntime, reason: str) -> None:
+        """Say why a worker is idle — once per distinct reason, not every tick."""
+        if getattr(rt, "_blocked_reason", None) == reason:
+            return
+        rt._blocked_reason = reason
+        self.bus.emit("warn", "Scheduler", f"{rt.spec['id']} idle: {reason}", rt.spec["id"])
 
     # -------------------------------------------------------------- context
     def _context(self, rt: InstanceRuntime, candles: List[Dict[str, Any]], i: int):
