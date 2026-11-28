@@ -108,6 +108,10 @@ class Strategy:
             "atr": int(params.get("atr_period", 14)),
         }
 
+    def context_needs(self) -> set:
+        """Which pre-computed context arrays this strategy actually reads."""
+        return {"fast", "slow", "rsi", "atr"}
+
     def default_params(self) -> Dict[str, Any]:
         out = {}
         for k, (lo, hi, is_int) in self.param_space.items():

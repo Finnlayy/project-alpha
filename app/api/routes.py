@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -27,6 +28,7 @@ from app.quant.hurst import hurst_dfa, hurst_regime
 from app.quant.lead_lag import cross_impact
 from app.quant.regime import classify_regime
 from app.quant.sentiment import sentiment_from_market_data
+from app.agents.rules import validate_program
 from app.strategies.registry import REGISTRY, describe_strategy_code, get_strategy
 
 router = APIRouter()
@@ -427,6 +429,107 @@ def spot_closed_orders(request: Request):
         raise HTTPException(status_code=502, detail=str(e))
 
 
+# ---------------------------------------------------------------------------
+# Paper-execution verification: proves the outbound order would be accepted
+# ---------------------------------------------------------------------------
+@router.get("/api/execution/paper/validate")
+def validate_paper_execution_endpoint(request: Request, symbol: str = "BTC/USD",
+                                      quantity: float = 0.0123, mark: float = 90000.0):
+    """Run the full offline order validation (marshalling, signing, live path).
+
+    Nothing is transmitted: the live order function is executed with its
+    transport replaced by a recorder, so the request it *would* send is captured
+    and then validated against real Kraken pair rules.
+    """
+    from app.execution.paper_validation import validate_paper_execution
+
+    app = _app(request)
+    spec = app.engine.pair_specs.get(symbol)
+    out = validate_paper_execution(symbol=symbol, quantity=quantity, mark=mark, spec_source=spec)
+    out["perp"] = validate_paper_execution(symbol=symbol, quantity=quantity, mark=mark,
+                                           perp=True, spec_source=spec)
+    return out
+
+
+@router.post("/api/execution/paper/replay")
+async def replay_paper_execution(request: Request):
+    """Replay fixture candles through the real tick/order/close path.
+
+    The sandbox cannot reach Kraken's OHLC, so the bars are generated here and
+    fed in bar by bar; everything downstream is production code. The response
+    says so explicitly so a PASS is never mistaken for a live-data run.
+    """
+    import numpy as np
+
+    from app.execution.paper_validation import replay_candles
+
+    app = _app(request)
+    body = await request.json() if await request.body() else {}
+    pair = body.get("pair") or "BTC/USD"
+    interval = int(body.get("interval") or 60)
+    bars = int(body.get("bars") or 320)
+    seed = int(body.get("seed") or 7)
+    instance_id = body.get("instanceId")
+    scratch_instance = None
+
+    if instance_id:
+        rt = app.engine.instances.get(instance_id)
+        if rt is None:
+            raise HTTPException(status_code=404, detail="instance is not running")
+    else:
+        program = None
+        agent_id = body.get("agentId")
+        if agent_id:
+            program = (app.lake.get_agent(agent_id) or {}).get("program")
+        if not program:
+            raise HTTPException(status_code=422, detail="either instanceId or agentId with a compiled program is required")
+        row = app.engine.start_instance(
+            strategy_type="COMPILED_TWIN", name=f"replay {agent_id}", symbol=pair,
+            interval_min=interval, params=body.get("params") or {}, mode="paper",
+            genome_source=str(agent_id), program=program,
+        )
+        app.engine._stop_loop(app.engine.instances[row["id"]])  # replay owns the ticks
+        rt = app.engine.instances[row["id"]]
+        scratch_instance = row["id"]
+
+    rng = np.random.default_rng(seed)
+    price = 30000 * np.exp(np.cumsum(rng.normal(float(body.get("drift") or -0.0006), 0.004, bars)))
+    rows = []
+    for i, p in enumerate(price):
+        o = float(p)
+        c = float(p * (1 + rng.normal(0, 0.001)))
+        rows.append({"time": int(time.time()) - (bars - i) * interval * 60,
+                     "open": o, "high": max(o, c) * 1.001, "low": min(o, c) * 0.999,
+                     "close": c, "volume": 100.0})
+    stop_after = body.get("stopAfterTrades")
+    result = replay_candles(app.engine, rt, rows, stop_after_trades=int(stop_after) if stop_after else None)
+
+    # A replay is a diagnostic, not a competitor. Unless the caller replays an
+    # existing instance, the scratch instance must not stay in the roster and
+    # must never appear on the leaderboard.
+    if scratch_instance:
+        try:
+            app.engine.stop_instance(scratch_instance, "REPLAY_DONE")
+            app.lake.set_instance_status(scratch_instance, "archived", "REPLAY_DONE")
+        except Exception as exc:  # noqa: BLE001 - never fail the diagnostic on cleanup
+            result["cleanupWarning"] = f"replay instance not archived: {exc}"
+        result["scratchInstanceArchived"] = scratch_instance
+    return result
+
+
+@router.get("/api/execution/order-tickets")
+def order_tickets(request: Request, instanceId: Optional[str] = None, limit: int = 100):
+    """Every order the engine built — paper and live — with its wire payload."""
+    app = _app(request)
+    rows = app.lake.order_tickets_for(instanceId, limit=limit)
+    return {
+        "tickets": rows,
+        "count": len(rows),
+        "blocked": sum(1 for r in rows if not r.get("ok")),
+        "wouldSignCount": sum(1 for r in rows if r.get("wireParams")),
+    }
+
+
 @router.get("/api/kraken/spot/trades-history")
 def spot_trades_history(request: Request, type: str = "all"):
     app = _app(request)
@@ -810,20 +913,168 @@ def strategies_templates(request: Request):
 
 @router.get("/api/strategies")
 def strategies_list(request: Request):
+    """Roster view. `unproven` = no closed trade yet, so no earned name."""
     app = _app(request)
     out = []
     for i in app.lake.list_instances(include_stopped=True):
-        out.append(_instance_to_strategy_view(i))
+        view = _instance_to_strategy_view(i)
+        has_trade = bool(app.lake.trades_for(instance_id=i["id"], limit=1))
+        view["unproven"] = not has_trade
+        if not has_trade:
+            # a name is only valid for an agent that has actually traded
+            view["rankedName"] = None
+            view["displayName"] = i.get("name")
+        out.append(view)
     return out
 
 
+# ---------------------------------------------------------------------------
+# Leaderboard: active agents only, top 10, ranked by outcome.
+# The evaluation lives in app/arena/leaderboard.py (shared, tested, documented).
+# ---------------------------------------------------------------------------
+from app.arena import leaderboard as arena_board  # noqa: E402
+
+LEADERBOARD_LIMIT = arena_board.LEADERBOARD_LIMIT
+
+
+def _leaderboard_entries(app: AppState, limit: int = LEADERBOARD_LIMIT,
+                         mint_names: bool = True) -> List[arena_board.Entry]:
+    """Every active agent, ranked and cut, with first-entry names minted."""
+    roster = [i for i in app.lake.list_instances(include_stopped=False)
+              if i.get("status") == "active"]
+    trades_by: Dict[str, List[Dict[str, Any]]] = {
+        inst["id"]: app.lake.trades_for(instance_id=inst["id"], limit=10_000)
+        for inst in roster
+    }
+    entries = arena_board.build_board(
+        roster, trades_by,
+        view_fn=lambda inst, trades: _strategy_queue_row(inst, trades),
+        limit=limit,
+    )
+    if mint_names:
+        arena_board.mint_names(entries, app.lake, limit=limit)
+    for entry in entries:
+        record = app.lake.get_instance(entry.row["strategyId"]) or {}
+        entry.row["rankedName"] = entry.row.get("rankedName") or record.get("ranked_name")
+        if not entry.row["rankedName"]:
+            # never traded (or not yet qualified): the raw name, marked unproven
+            entry.row["unproven"] = True
+        entry.row["displayName"] = entry.row.get("rankedName") or entry.row.get("strategyName")
+        entry.row["rankedNameAt"] = record.get("ranked_name_at")
+        entry.row["evaluation"] = entry.metrics.as_dict()
+    return entries
+
+
+@router.post("/api/leaderboard/names/revoke-unearned")
+def revoke_unearned_names(request: Request):
+    """Clear names minted for agents that never closed a trade (one-off repair).
+
+    Names are permanent once *earned*; a name handed out before that rule
+    existed is not earned, so it is removed and will be re-minted on the agent's
+    first real trade.
+    """
+    _require_session(request)
+    app = _app(request)
+    cleared = []
+    for inst in app.lake.list_instances(include_stopped=True):
+        if not inst.get("ranked_name"):
+            continue
+        if app.lake.trades_for(instance_id=inst["id"], limit=1):
+            continue
+        with app.lake._lock:
+            app.lake._conn.execute(
+                "UPDATE instances SET ranked_name=NULL, ranked_name_at=NULL, ranked_rank=NULL WHERE id=?",
+                [inst["id"]],
+            )
+        cleared.append({"id": inst["id"], "name": inst["ranked_name"]})
+    return {"cleared": cleared, "count": len(cleared)}
+
+
+@router.get("/api/leaderboard/names")
+def leaderboard_names(request: Request):
+    """Minted names, signature techniques and a few alternates per agent."""
+    from app.arena import naming
+
+    app = _app(request)
+    entries = _leaderboard_entries(app)
+    out = []
+    for entry in entries:
+        row = entry.row
+        agent = {"id": row["strategyId"], "strategyType": row.get("strategyType")}
+        out.append({
+            "id": row["strategyId"],
+            "name": row.get("rankedName"),
+            "displayName": row.get("displayName"),
+            "strategyName": row.get("strategyName"),
+            "rank": row.get("rank"),
+            "onLeaderboard": row.get("onLeaderboard"),
+            "technique": naming.technique_for(agent, entry.rank),
+            "alternates": naming.name_candidates(agent, entry.rank, 3),
+        })
+    return {"names": out, "count": len(out)}
+
+
+@router.get("/api/leaderboard/debug")
+def leaderboard_debug(request: Request):
+    """Why is an agent (not) on the board? Intended for triage, cheap to read."""
+    app = _app(request)
+    roster = app.lake.list_instances(include_stopped=True)
+    running = {r["id"]: r for r in app.engine.status()["instances"]}
+    rows = []
+    for i in roster:
+        rows.append({
+            "id": i["id"],
+            "name": i.get("name"),
+            "rankedName": i.get("ranked_name"),
+            "status": i.get("status"),
+            "engine": running.get(i["id"], {}).get("status"),
+            "eligible": i.get("status") == "active",
+            "trades": len(app.lake.trades_for(instance_id=i["id"])),
+        })
+    rows.sort(key=lambda r: (not r["eligible"], r["id"]))
+    return {
+        "roster": len(roster),
+        "eligible": sum(1 for r in rows if r["eligible"]),
+        "engineInstances": len(running),
+        "agents": rows[:50],
+    }
+
+
+@router.get("/api/leaderboard")
+def leaderboard(request: Request, limit: int = LEADERBOARD_LIMIT):
+    """Top-N active agents. Non-active rows are reported, never ranked."""
+    app = _app(request)
+    cap = max(0, min(int(limit or LEADERBOARD_LIMIT), 100))
+    entries = _leaderboard_entries(app, limit=cap)
+    active = sum(1 for i in app.lake.list_instances(include_stopped=False)
+                 if i.get("status") == "active")
+    return {
+        "agents": [e.row for e in entries[:cap]],
+        **arena_board.board_summary(entries, cap, active),
+    }
+
+
 def _instance_to_strategy_view(i: Dict[str, Any]) -> Dict[str, Any]:
+    program = i.get("program")
+    if program:
+        # a compiled twin: show its own conditions, not a registry listing
+        from app.agents.rules import program_to_python
+
+        description = (
+            f"Compiled twin of {program['source']['ref']} — executes "
+            + " · ".join(f"{side}: {r['text']}" for side, r in (program.get("rules") or {}).items())
+        )
+        code = program_to_python(program)
+    else:
+        description = i.get("description") or get_strategy(i["strategy_type"]).description
+        code = describe_strategy_code(i["strategy_type"], i.get("params", {}))
     return {
         "id": i["id"],
         "name": i["name"],
-        "description": i.get("description") or get_strategy(i["strategy_type"]).description,
+        "description": description,
         "strategyType": i["strategy_type"],
-        "code": describe_strategy_code(i["strategy_type"], i.get("params", {})),
+        "code": code,
+        "programType": "compiled_twin" if program else "registry",
         "status": "archived" if i["status"] == "stopped" else i["status"],
         "assetPair": i["symbol"],
         "interval": i["interval_min"],
@@ -834,6 +1085,9 @@ def _instance_to_strategy_view(i: Dict[str, Any]) -> Dict[str, Any]:
         "createdAt": datetime.fromtimestamp(i["created_at"] / 1000, tz=timezone.utc).isoformat() if i.get("created_at") else None,
         "version": 1,
         "genomeSource": i.get("genome_source") or "",
+        # minted on first leaderboard entry; the raw name is never overwritten
+        "rankedName": i.get("ranked_name"),
+        "displayName": i.get("ranked_name") or i.get("name"),
         "initialBalance": i.get("initial_balance"),
     }
 
@@ -855,6 +1109,214 @@ async def strategies_create(request: Request):
         mode="paper" if body.get("executionMode") in (None, "paper") else "paper",  # UI creation always starts paper
     )
     return _instance_to_strategy_view(row)
+
+
+# ---------------------------------------------------------------- agent twins
+_AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
+
+
+def _serialize_agent(agent: Dict[str, Any], lake) -> Dict[str, Any]:
+    """Merge a stored persona with its live instances + ledger facts."""
+    instances = []
+    total_r = 0.0
+    closed = 0
+    for iid in lake.agent_instances(agent["id"]):
+        inst = lake.get_instance(iid)
+        trades = lake.trades_for(iid) if hasattr(lake, "trades_for") else []
+        r_vals = [t.get("r_multiple") for t in trades if isinstance(t.get("r_multiple"), (int, float))]
+        total_r += sum(r_vals)
+        closed += len(trades)
+        instances.append(
+            {
+                "id": iid,
+                "status": (inst or {}).get("status"),
+                "pair": (inst or {}).get("symbol"),
+                "interval": (inst or {}).get("interval_min"),
+                "trades": len(trades),
+            }
+        )
+    out = dict(agent)
+    out["programType"] = "compiled_twin" if agent.get("program") else "registry"
+    out["instances"] = instances
+    out["realizedR"] = round(total_r, 4) if closed else None
+    out["closedTrades"] = closed
+    out["live"] = any(i["status"] in ("active", "paused") for i in instances)
+    return out
+
+
+@router.get("/api/agents")
+def agents_list(request: Request, includeArchived: int = 0):
+    app = _app(request)
+    return [_serialize_agent(a, app.lake) for a in app.lake.list_agents(include_archived=bool(includeArchived))]
+
+
+@router.get("/api/agents/{agent_id}")
+def agents_get(request: Request, agent_id: str):
+    app = _app(request)
+    agent = app.lake.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="agent not found")
+    return _serialize_agent(agent, app.lake)
+
+
+@router.post("/api/agents/extract")
+def agents_extract(request: Request, repo: str):
+    """Inspect a public GitHub repo and return a REAL, evidence-backed strategy profile.
+
+    Nothing is invented: every mechanism carries a file path + line, and anything
+    not found is listed in `gaps`. The profile is NOT persisted here.
+    """
+    from app.agents.extract import extract_from_github
+
+    try:
+        extraction = extract_from_github(repo)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:  # noqa: BLE001 - surface provider/network failure honestly
+        raise HTTPException(status_code=424, detail=f"could not inspect {repo}: {str(exc)[:200]}")
+    payload = extraction.as_dict()
+    payload["suggestedPersona"] = {
+        "strategyType": extraction.strategy_type,
+        "strategyParams": extraction.params,
+        "name": extraction.source_ref.split("/")[-1].replace("-", " ").title() or "Twin",
+        "sourceRef": extraction.source_ref,
+    }
+    return payload
+
+
+@router.post("/api/agents")
+async def agents_create(request: Request):
+    app = _app(request)
+    body = await request.json()
+
+    agent_id = (body.get("id") or "").strip().lower()
+    if not _AGENT_ID_RE.match(agent_id):
+        raise HTTPException(status_code=422, detail="id must be 2-41 chars: a-z, 0-9, _ or -")
+
+    strategy_type = body.get("strategyType") or "EMA_TREND_RSI"
+    program = body.get("program")
+    if program is None:
+        program = ((body.get("extraction") or {}).get("compiled") or {}).get("program")
+    if program is not None:
+        try:
+            validate_program(program)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"invalid program: {exc}")
+        strategy_type = "COMPILED_TWIN"
+        params = dict(program.get("param_values") or {})
+    else:
+        if strategy_type not in REGISTRY:
+            raise HTTPException(
+                status_code=422,
+                detail=f"unknown strategyType '{strategy_type}'. Known: {sorted(REGISTRY)} or COMPILED_TWIN with a program",
+            )
+        # params are clamped by the real strategy's declared gene space
+        strategy = get_strategy(strategy_type)
+        params = strategy.clamp_genes(body.get("strategyParams") or {})
+
+    extraction = body.get("extraction") or {}
+    stored = app.lake.upsert_agent(
+        {
+            "id": agent_id,
+            "name": body.get("name") or agent_id,
+            "title": body.get("title") or "",
+            "strategy_type": strategy_type,
+            "strategy_params": params,
+            "avatar_label": (body.get("avatarLabel") or agent_id[:2]).upper()[:3],
+            "color": body.get("color") or "#38bdf8",
+            "symbol": body.get("symbol") or "",
+            "backstory": body.get("backstory") or "",
+            "voice": body.get("voice") or "",
+            "personality": body.get("personality") or {},
+            "source_kind": body.get("sourceKind") or "manual",
+            "source_ref": body.get("sourceRef") or "",
+            "source_commit": body.get("sourceCommit") or "",
+            "extraction": extraction,
+            "program": program,
+        }
+    )
+    return _serialize_agent(stored, app.lake)
+
+
+@router.put("/api/agents/{agent_id}")
+async def agents_update(request: Request, agent_id: str):
+    """Edit persona fields only. Strategy logic is immutable at runtime; changing it
+    means deploying a new agent_id (twin provenance must stay reproducible)."""
+    app = _app(request)
+    existing = app.lake.get_agent(agent_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="agent not found")
+    body = await request.json()
+
+    mutable = ("name", "title", "avatarLabel", "color", "symbol", "backstory", "voice", "personality")
+    merged = dict(existing)
+    if "avatarLabel" in body:
+        body["avatar_label"] = (body.pop("avatarLabel") or existing["avatar_label"]).upper()[:3]
+    for key in mutable:
+        if key in body and body[key] is not None:
+            if key == "personality":
+                merged["personality"] = {**(existing.get("personality") or {}), **(body[key] or {})}
+            else:
+                merged[key] = body[key]
+
+    rejected = [
+        k for k in ("strategyType", "strategyParams", "sourceRef", "sourceCommit", "program")
+        if k in body and body[k] not in (None, "")
+    ]
+    stored = app.lake.upsert_agent(merged)
+    out = _serialize_agent(stored, app.lake)
+    if rejected:
+        out["ignoredFields"] = {"fields": rejected, "reason": "twin logic/provenance is immutable; deploy a new agent_id"}
+    return out
+
+
+@router.post("/api/agents/{agent_id}/deploy")
+async def agents_deploy(request: Request, agent_id: str):
+    """Instantiate the twin as a REAL strategy instance so it competes in the Arena."""
+    app = _app(request)
+    agent = app.lake.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="agent not found")
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - body is optional
+        body = {}
+
+    symbol = body.get("assetPair") or body.get("pair") or "BTC/USD"
+    interval = int(body.get("interval") or app.settings.default_interval)
+    program = agent.get("program")
+    if program:
+        # dry-run the program on real cached candles BEFORE it trades, so a broken
+        # program is rejected instead of silently doing nothing
+        from app.agents.dryrun import dry_run_program
+
+        check = dry_run_program(app.lake, program, symbol, interval)
+        if not check["ok"]:
+            raise HTTPException(status_code=422, detail=f"program cannot run: {check['error']}")
+    row = app.engine.start_instance(
+        strategy_type=agent["strategy_type"],
+        name=agent["name"],
+        symbol=symbol,
+        interval_min=interval,
+        params=agent["strategy_params"],
+        mode="paper",
+        program=program,
+    )
+    app.lake.link_agent_instance(agent_id, row["id"])
+    return {"success": True, "instance": _instance_to_strategy_view(row), "agent": _serialize_agent(app.lake.get_agent(agent_id), app.lake)}
+
+
+@router.delete("/api/agents/{agent_id}")
+def agents_archive(request: Request, agent_id: str):
+    app = _app(request)
+    agent = app.lake.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="agent not found")
+    for iid in app.lake.agent_instances(agent_id):
+        app.engine.stop_instance(iid, "AGENT_ARCHIVED")
+    app.lake.archive_agent(agent_id)
+    return {"success": True, "id": agent_id}
 
 
 @router.put("/api/strategies/{sid}")
@@ -890,16 +1352,28 @@ async def strategies_update(request: Request, sid: str):
 
 @router.delete("/api/strategies/{sid}")
 def strategies_delete(request: Request, sid: str):
+    """Stop the instance *and* purge it from the lake.
+
+    Stopping alone left the row in `instances`, so the agent reappeared on the
+    next `/api/strategies` call (and after a restart) despite a 200 response.
+    """
     app = _app(request)
     app.engine.stop_instance(sid, "DELETED")
-    return {"success": True}
+    purged = app.lake.delete_instance(sid)
+    app.engine.instances.pop(sid, None)
+    return {"success": True, "deleted": purged, "id": sid}
 
 
 @router.post("/api/strategies/{sid}/archive")
 def strategies_archive(request: Request, sid: str):
     app = _app(request)
     app.engine.stop_instance(sid, "ARCHIVED")
-    return _instance_to_strategy_view(app.lake.get_instance(sid) or {})
+    # stop_instance leaves the row as `stopped`; archiving must be persisted or
+    # the agent comes back to life on the next boot
+    app.lake.set_instance_status(sid, "archived", "ARCHIVED")
+    # the client reads `data.strategy`; returning the bare view made archiving
+    # write `undefined` into the roster until the next full refetch
+    return {"success": True, "strategy": _instance_to_strategy_view(app.lake.get_instance(sid) or {})}
 
 
 @router.post("/api/strategies/{sid}/restore")
@@ -908,7 +1382,12 @@ def strategies_restore(request: Request, sid: str):
     row = app.lake.get_instance(sid)
     if not row:
         raise HTTPException(status_code=404, detail="instance not found")
-    return app.engine.toggle_instance(sid)
+    result = app.engine.toggle_instance(sid)
+    return {
+        "success": True,
+        "result": result,
+        "strategy": _instance_to_strategy_view(app.lake.get_instance(sid) or row),
+    }
 
 
 # --------------------------------------------------------------------- logs
@@ -938,11 +1417,47 @@ def logs(request: Request):
             "activeLedgerMode": app.settings.execution_mode,
             "hasCredentials": _credentials_status(app)["hasCredentials"],
         },
-        "orders": app.lake.trades_for(limit=100)[::-1],
+        "orders": [_trade_as_order(t) for t in app.lake.trades_for(limit=100)[::-1]],
         "balances": {},
         "strategyPnL": _strategy_pnl(app),
     }
     return out
+
+
+def _trade_as_order(t: Dict[str, Any]) -> Dict[str, Any]:
+    """Project a ledger trade onto the `TradeOrder` shape the UI consumes.
+
+    `/api/logs` used to return `trades_for(...)` verbatim: snake_case rows with
+    entry_price/exit_price and no `price`, `type` or `total`. The client types
+    those as TradeOrder and renders `${order.price.toLocaleString()}`, and
+    `${undefined.toLocaleString()}` throws — which, with no error boundary,
+    unmounted the whole React tree the moment the Overview page opened with any
+    trade in the lake. Projecting here keeps one contract for every consumer.
+    """
+    side = (t.get("side") or "long").lower()
+    entry = t.get("entry_price")
+    exit_ = t.get("exit_price")
+    amount = t.get("amount") or 0.0
+    # An exit is what the ledger actually records: show the closing fill.
+    price = exit_ if exit_ not in (None, 0) else entry
+    return {
+        "id": t.get("id"),
+        "strategyId": t.get("instance_id"),
+        "strategyName": t.get("strategy_id"),
+        "timestamp": t.get("exit_time") or t.get("entry_time"),
+        "type": "buy" if side in ("long", "buy") else "sell",
+        "side": side,
+        "price": price,
+        "entryPrice": entry,
+        "exitPrice": exit_,
+        "amount": amount,
+        "total": t.get("notional_usd") or (price or 0.0) * (amount or 0.0),
+        "pair": t.get("pair"),
+        "status": "filled",
+        "executionMode": t.get("mode"),
+        "pnl": t.get("net_pnl"),
+        "rMultiple": t.get("r_multiple"),
+    }
 
 
 def _strategy_pnl(app: AppState) -> List[Dict[str, Any]]:
@@ -1010,7 +1525,8 @@ def queue_matrices(request: Request):
             "worstTradeUSD": round(min(net), 2) if net else 0.0,
             "activeWorkers": len([i for i in insts if i["status"] == "active"]),
             "strategies": [_strategy_queue_row(i, trades) for i in insts],
-            "allTimeTrades": trades[-100:][::-1],
+            # same projection as /api/logs: the UI renders price/total/type
+            "allTimeTrades": [_trade_as_order(t) for t in trades[-100:][::-1]],
             "pnlTrajectory": [
                 {"tradeIndex": n + 1, "time": t["exit_time"][:16].replace("T", " "), "tradePnL": round(t["net_pnl"], 2), "cumPnL": round(sum(x["net_pnl"] for x in trades[: n + 1]), 2), "pair": t["pair"], "type": t["side"], "strategyName": t["strategy_id"]}
                 for n, t in enumerate(trades[-200:])
@@ -1026,8 +1542,11 @@ def _strategy_queue_row(i: Dict[str, Any], trades: List[Dict[str, Any]]) -> Dict
     mine = [t for t in trades if t.get("instance_id") == i["id"]]
     net = [float(t.get("net_pnl") or 0.0) for t in mine]
     wins = [x for x in net if x > 0]
-    losses = [x for x in net if x <= 0]
-    pf = round(sum(wins) / abs(sum(losses)), 2) if losses and sum(losses) != 0 else (999.0 if wins else 0.0)
+    losses = [x for x in net if x < 0]
+    # real metrics (drawdown, expectancy, profit factor) — the previous version
+    # hardcoded maxDrawdown to 0.0 and inflated PF to 999 for all-win agents
+    m = arena_board.queue_metrics(mine, float(i.get("initial_balance") or 0.0))
+    pf = m["profitFactor"] if m["profitFactor"] is not None else 0.0
     view = _instance_to_strategy_view(i)
     status = view.get("status") or "inactive"
     if status in ("archived", "stopped"):
@@ -1043,11 +1562,12 @@ def _strategy_queue_row(i: Dict[str, Any], trades: List[Dict[str, Any]]) -> Dict
         "totalTrades": len(net),
         "winningTrades": len(wins),
         "losingTrades": len(losses),
-        "winRate": round(100.0 * len(wins) / len(net), 1) if net else 0.0,
+        "winRate": m["winRate"],
         "volumeTradedUSD": round(sum(float(t.get("notional_usd") or 0.0) for t in mine), 2),
         "profitFactor": pf,
-        "maxDrawdown": 0.0,
-        "avgTradeReturn": round(sum(net) / len(net), 2) if net else 0.0,
+        "maxDrawdown": m["maxDrawdownPercent"],
+        "maxDrawdownUSD": m["maxDrawdownUSD"],
+        "avgTradeReturn": m["expectancyUSD"],
         "bestTrade": round(max(net), 2) if net else 0.0,
         "worstTrade": round(min(net), 2) if net else 0.0,
         "trades": mine[-50:][::-1],
@@ -1077,10 +1597,15 @@ def backtest_ohlc(request: Request, pair: str = "BTC/USD", interval: int = 5, co
     app = _app(request)
     candles, source = app.candle_cache(pair, interval, limit=count)
     if not candles:
-        raise HTTPException(status_code=424, detail=f"no candles for {pair}/{interval}m — Kraken REST unreachable and lake empty")
+        tried = ", ".join(f"{t['provider']}:{t['status']}" for t in (app.last_candle_trace or [])) or "no providers configured"
+        raise HTTPException(
+            status_code=424,
+            detail=f"no candles for {pair}/{interval}m — every live provider is unreachable and the lake is empty ({tried})",
+        )
     return {
         "pair": pair,
         "interval": interval,
+        "providerTrace": app.last_candle_trace or [],
         "total": len(candles),
         "candles": [
             {"time": c["time"], "open": c["open"], "high": c["high"], "low": c["low"], "close": c["close"], "volume": c["volume"], "timestamp": datetime.fromtimestamp(c["time"], tz=timezone.utc).isoformat()}
@@ -1112,11 +1637,25 @@ async def backtest_run(request: Request):
     strat_row = None
     if body.get("strategyId"):
         strat_row = app.lake.get_instance(body["strategyId"])
-    strategy_type = (strat_row or {}).get("strategy_type") or body.get("strategyType") or "EMA_TREND_RSI"
-    if strategy_type not in REGISTRY:
-        raise HTTPException(status_code=422, detail=f"unknown strategy type {strategy_type}")
-    strategy = get_strategy(strategy_type)
-    params = (strat_row or {}).get("params") or body.get("parameters") or strategy.default_params()
+    agent_row = app.lake.get_agent(body["agentId"]) if body.get("agentId") else None
+    strategy_type = (
+        (strat_row or {}).get("strategy_type")
+        or (agent_row or {}).get("strategy_type")
+        or body.get("strategyType")
+        or "EMA_TREND_RSI"
+    )
+    program = (strat_row or {}).get("program") or (agent_row or {}).get("program")
+    if program:
+        # backtest the twin's OWN compiled rules
+        from app.agents.compiled import CompiledTwin
+
+        strategy = CompiledTwin(program)
+        params = dict(program.get("param_values") or {})
+    else:
+        if strategy_type not in REGISTRY:
+            raise HTTPException(status_code=422, detail=f"unknown strategy type {strategy_type}")
+        strategy = get_strategy(strategy_type)
+        params = (strat_row or {}).get("params") or body.get("parameters") or strategy.default_params()
 
     cfg = BacktestConfig(
         initial_balance_usd=initial,
@@ -1436,7 +1975,7 @@ async def quant_sentiment(request: Request, symbol: Optional[str] = None):
     # UI aliases
     res["sentiment_score"] = res.get("score")
     res["label"] = (res.get("sentiment") or "UNAVAILABLE").upper()
-    res["confidence"] = round(0.4 + 0.2 * (len(funding) > 0) + 0.2 * (momentum is not None) + 0.2 * (spread is not None), 2)
+    res["confidence"] = round(0.4 + 0.2 * bool(funding) + 0.2 * (momentum is not None) + 0.2 * (spread is not None), 2)
     res["note"] = "score is computed from real funding rates + 24h momentum + spread; no NLP/news model is deployed"
     return res
 
@@ -1862,6 +2401,67 @@ def lake_seed(request: Request):
     return lake_sync(request)
 
 
+@router.post("/api/lake/import")
+async def lake_import(request: Request):
+    """Persist captured provider OHLC rows into the lake (no fabrication).
+
+    Body: {pair, interval, candles:[{time,open,high,low,close,volume}]}
+    or a raw Kraken envelope: {result:{<PAIR>:[[t,o,h,l,c,vwap,vol,count]]}}.
+    Only structurally valid rows are written; the response reports counts.
+    """
+    app = _app(request)
+    body = await request.json()
+    pair = body.get("pair") or "BTC/USD"
+    interval = int(body.get("interval") or app.settings.default_interval)
+
+    rows = body.get("candles")
+    if rows is None and isinstance(body.get("result"), dict):
+        for key, value in body["result"].items():
+            if key != "last" and isinstance(value, list) and value:
+                rows = [
+                    {"time": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": r[6] if len(r) > 6 else 0}
+                    for r in value
+                ]
+                break
+    if not isinstance(rows, list) or not rows:
+        raise HTTPException(status_code=422, detail="provide candles[] or a Kraken result envelope")
+
+    clean = []
+    for r in rows:
+        try:
+            t = int(r["time"])
+            o, h, l, c = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (h >= l > 0 and o > 0 and c > 0):
+            continue
+        clean.append({"time": t, "open": o, "high": h, "low": l, "close": c, "volume": float(r.get("volume") or 0.0)})
+    if not clean:
+        raise HTTPException(status_code=422, detail="no structurally valid candle rows in payload")
+
+    removed = 0
+    if body.get("replace"):
+        # Importing a captured segment: drop stale rows for this pair/interval so the
+        # series is not spliced with disjoint older segments (which would render as
+        # fake gaps). Only this pair/interval is touched.
+        with app.lake._lock:
+            removed = app.lake._conn.execute(
+                "DELETE FROM candles WHERE symbol=? AND interval_min=?", [pair, interval]
+            ).fetchone()[0]
+
+    written = app.lake.upsert_candles(pair, interval, clean)
+    return {
+        "success": True,
+        "pair": pair,
+        "interval": interval,
+        "received": len(rows),
+        "removed": removed,
+        "written": written,
+        "firstBar": min(r["time"] for r in clean),
+        "lastBar": max(r["time"] for r in clean),
+    }
+
+
 @router.post("/api/lake/compact")
 def lake_compact(request: Request):
     app = _app(request)
@@ -2012,13 +2612,24 @@ async def run_control(request: Request):
     app = _app(request)
     body = await request.json()
     action = body.get("action") or ("start" if body.get("run") else "stop")
+    instance_id = body.get("id")
     if action in ("start", "resume"):
-        row = app.lake.get_instance(body.get("id") or "") if body.get("id") else None
+        row = app.lake.get_instance(instance_id) if instance_id else None
         if row:
-            return {"success": True, "result": app.engine.toggle_instance(row["id"])}
+            return {"success": True, "result": app.engine.resume_instance(row["id"])}
         raise HTTPException(status_code=422, detail="provide an instance id to start")
-    app.engine.cancel_all()
-    return {"success": True, "result": "all stopped"}
+    if action in ("stop", "pause"):
+        if instance_id:
+            row = app.lake.get_instance(instance_id)
+            if not row:
+                raise HTTPException(status_code=404, detail="instance not found")
+            return {"success": True, "result": app.engine.pause_instance(row["id"])}
+        app.engine.cancel_all()
+        return {"success": True, "result": "all stopped"}
+    if action in ("stop-all", "cancel-all"):
+        app.engine.cancel_all()
+        return {"success": True, "result": "all stopped"}
+    raise HTTPException(status_code=422, detail=f"unknown action: {action}")
 
 
 @router.post("/api/emergency/cancel-all")

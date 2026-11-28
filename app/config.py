@@ -91,6 +91,10 @@ class Settings:
     # --- Execution ---
     min_poll_seconds: float = 5.0
     initial_paper_balance_usd: float = 10000.0
+    # Fees model the CURRENT maker tier of the account this would trade on. When
+    # volume grows past a Kraken tier, this rate moves with it instead of
+    # silently understating every trade (paper and live use the same field).
+    fee_rate: float = 0.0016
     base_budget_usd: float = 100.0  # per M8 instance, per blueprint example
     live_order_2fa: bool = True
 
@@ -128,6 +132,7 @@ def load_settings() -> Settings:
     settings.default_interval = _env_int("ALPHA_DEFAULT_INTERVAL", settings.default_interval)
     settings.min_poll_seconds = _env_float("ALPHA_MIN_POLL_SECONDS", settings.min_poll_seconds)
     settings.initial_paper_balance_usd = _env_float("ALPHA_PAPER_BALANCE", settings.initial_paper_balance_usd)
+    settings.fee_rate = _env_float("ALPHA_FEE_RATE", settings.fee_rate)
     settings.base_budget_usd = _env_float("ALPHA_BASE_BUDGET", settings.base_budget_usd)
     settings.telegram_token = _env("TELEGRAM_BOT_TOKEN")
     settings.telegram_chat_id = _env("TELEGRAM_CHAT_ID")

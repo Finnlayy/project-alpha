@@ -36,7 +36,10 @@ CREATE TABLE IF NOT EXISTS instances (
     interval_min INTEGER, mode VARCHAR, status VARCHAR,
     params_json VARCHAR, created_at BIGINT, stopped_at BIGINT,
     stop_reason VARCHAR, initial_balance DOUBLE, genome_source VARCHAR,
-    description VARCHAR
+    description VARCHAR,
+    ranked_name VARCHAR,
+    ranked_name_at BIGINT,
+    ranked_rank INTEGER
 );
 CREATE TABLE IF NOT EXISTS trades (
     id VARCHAR PRIMARY KEY,
@@ -62,13 +65,57 @@ CREATE TABLE IF NOT EXISTS state_machine (
 CREATE TABLE IF NOT EXISTS events (
     id BIGINT, ts BIGINT, level VARCHAR, module VARCHAR, message VARCHAR, strategy_id VARCHAR
 );
+CREATE TABLE IF NOT EXISTS order_tickets (
+    id VARCHAR PRIMARY KEY,
+    instance_id VARCHAR, created_at BIGINT, mode VARCHAR, pair VARCHAR,
+    action VARCHAR, side VARCHAR, ordertype VARCHAR,
+    volume DOUBLE, price DOUBLE, notional_usd DOUBLE,
+    ok BOOLEAN, errors_json VARCHAR, warnings_json VARCHAR,
+    wire_json VARCHAR, pair_spec_source VARCHAR
+);
 CREATE TABLE IF NOT EXISTS paper_accounts (
     mode VARCHAR PRIMARY KEY, balance_usd DOUBLE, updated_at BIGINT
+);
+-- Agent personas (the "soul" of a Battle Arena agent) -----------------------
+CREATE TABLE IF NOT EXISTS agents (
+    id VARCHAR PRIMARY KEY,
+    name VARCHAR, title VARCHAR, strategy_type VARCHAR,
+    strategy_params_json VARCHAR,
+    avatar_label VARCHAR, color VARCHAR, symbol VARCHAR,
+    backstory VARCHAR, voice VARCHAR, personality_json VARCHAR,
+    source_kind VARCHAR, source_ref VARCHAR, source_commit VARCHAR,
+    extraction_json VARCHAR, program_json VARCHAR,
+    created_at BIGINT, updated_at BIGINT, archived BOOLEAN
+);
+CREATE TABLE IF NOT EXISTS agent_instances (
+    agent_id VARCHAR, instance_id VARCHAR,
+    linked_at BIGINT,
+    PRIMARY KEY (agent_id, instance_id)
 );
 """
 
 
 class DataLake:
+    def _migrate(self) -> None:
+        """Additive, idempotent migrations for lakes created by older versions."""
+        def columns(table: str) -> set:
+            # DESCRIBE returns (column_name, column_type, ...) — reliable across versions
+            return {row[0] for row in self._conn.execute(f"DESCRIBE {table}").fetchall()}
+
+        if "program_json" not in columns("instances"):
+            self._conn.execute("ALTER TABLE instances ADD COLUMN program_json VARCHAR")
+        if "program_json" not in columns("agents"):
+            self._conn.execute("ALTER TABLE agents ADD COLUMN program_json VARCHAR")
+        inst_cols = columns("instances")
+        for col, ddl in (
+            ("ranked_name", "VARCHAR"),
+            ("ranked_name_at", "BIGINT"),
+            ("ranked_rank", "INTEGER"),
+        ):
+            if col not in inst_cols:
+                # the leaderboard name is minted once and never re-rolled
+                self._conn.execute(f"ALTER TABLE instances ADD COLUMN {col} {ddl}")
+
     def __init__(self, path: str):
         self.path = path
         self._lock = threading.RLock()
@@ -76,6 +123,7 @@ class DataLake:
         for stmt in SCHEMA.strip().split(";"):
             if stmt.strip():
                 self._conn.execute(stmt)
+        self._migrate()
         self._event_seq = self._next_event_id()
 
     def close(self) -> None:
@@ -109,7 +157,14 @@ class DataLake:
     def upsert_instance(self, inst: Dict[str, Any]) -> None:
         with self._lock:
             self._conn.execute(
-                """INSERT OR REPLACE INTO instances VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                # explicit column list: positional INSERTs silently corrupt rows
+                # as soon as a migration appends a column
+                """INSERT OR REPLACE INTO instances
+                   (id, strategy_type, name, symbol, interval_min, mode, status,
+                    params_json, created_at, stopped_at, stop_reason, initial_balance,
+                    genome_source, description, program_json,
+                    ranked_name, ranked_name_at, ranked_rank)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 [
                     inst["id"], inst.get("strategy_type", ""), inst.get("name", ""), inst.get("symbol", ""),
                     int(inst.get("interval_min") or 15), inst.get("mode", "paper"), inst.get("status", "active"),
@@ -117,21 +172,115 @@ class DataLake:
                     int(inst.get("stopped_at") or 0) or None, inst.get("stop_reason"),
                     float(inst.get("initial_balance") or 0.0), inst.get("genome_source"),
                     inst.get("description", ""),
+                    json.dumps(inst["program"]) if inst.get("program") else None,
+                    # a minted leaderboard name is permanent once assigned
+                    inst.get("ranked_name"), inst.get("ranked_name_at"),
+                    inst.get("ranked_rank"),
                 ],
             )
 
-    def get_instance(self, instance_id: str) -> Optional[Dict[str, Any]]:
+    # ------------------------------------------------------------ order tickets
+    def add_order_ticket(self, ticket_id: str, instance_id: str, mode: str,
+                         summary: Dict[str, Any]) -> None:
+        """Persist an order ticket, valid or blocked — paper and live alike."""
+        intent = summary.get("intent") or {}
+        tk = summary.get("ticket") or {}
         with self._lock:
-            row = self._conn.execute("SELECT * FROM instances WHERE id=?", [instance_id]).fetchone()
-        return self._row_to_instance(row) if row else None
+            self._conn.execute(
+                """INSERT OR REPLACE INTO order_tickets
+                   (id, instance_id, created_at, mode, pair, action, side, ordertype,
+                    volume, price, notional_usd, ok, errors_json, warnings_json,
+                    wire_json, pair_spec_source)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                [
+                    ticket_id, instance_id, int(time.time() * 1000), mode, intent.get("symbol"),
+                    intent.get("action"), tk.get("type"), tk.get("ordertype"),
+                    float(tk.get("volume") or 0), float(tk.get("price") or 0),
+                    float(tk.get("notionalUsd") or 0), bool(tk.get("ok")),
+                    json.dumps(summary.get("blockers") or []),
+                    json.dumps(summary.get("warnings") or []),
+                    json.dumps(summary.get("wouldSign")) if summary.get("wouldSign") else None,
+                    tk.get("pairSpecSource"),
+                ],
+            )
+
+    def order_tickets_for(self, instance_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        q = "SELECT * FROM order_tickets"
+        args: List[Any] = []
+        if instance_id:
+            q += " WHERE instance_id=?"
+            args.append(instance_id)
+        q += " ORDER BY created_at DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(q, args).fetchall()
+        cols = ("id", "instance_id", "created_at", "mode", "pair", "action", "side", "ordertype",
+                "volume", "price", "notional_usd", "ok", "errors_json", "warnings_json",
+                "wire_json", "pair_spec_source")
+        out = []
+        for r in rows:
+            d = dict(zip(cols, r))
+            d["errors"] = json.loads(d.pop("errors_json") or "[]")
+            d["warnings"] = json.loads(d.pop("warnings_json") or "[]")
+            raw = d.pop("wire_json", None)
+            d["wireParams"] = json.loads(raw) if raw else None
+            out.append(d)
+        return out
+
+    def get_instance(self, instance_id: str) -> Optional[Dict[str, Any]]:
+        rows = self._instance_rows("SELECT * FROM instances WHERE id=?", [instance_id])
+        return rows[0] if rows else None
 
     def list_instances(self, include_stopped: bool = False) -> List[Dict[str, Any]]:
         q = "SELECT * FROM instances"
         if not include_stopped:
             q += " WHERE status IN ('active','paused')"
+        return self._instance_rows(q + " ORDER BY created_at ASC")
+
+    def set_ranked_name(self, instance_id: str, ranked_name: str, rank: int) -> None:
+        """Persist the name minted on first leaderboard entry (write once)."""
         with self._lock:
-            rows = self._conn.execute(q + " ORDER BY created_at ASC").fetchall()
-        return [self._row_to_instance(r) for r in rows]
+            self._conn.execute(
+                "UPDATE instances SET ranked_name=?, ranked_name_at=?, ranked_rank=? "
+                "WHERE id=? AND (ranked_name IS NULL OR ranked_name='')",
+                [ranked_name, int(time.time() * 1000), int(rank), instance_id],
+            )
+
+    def clear_ranked_name(self, instance_id: str) -> None:
+        """Drop an unearned name (agent has no closed trade). Self-healing."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE instances SET ranked_name=NULL, ranked_name_at=NULL, ranked_rank=NULL "
+                "WHERE id=?",
+                [instance_id],
+            )
+
+    def ranked_names(self) -> List[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ranked_name FROM instances WHERE ranked_name IS NOT NULL AND ranked_name<>''"
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def delete_instance(self, instance_id: str) -> bool:
+        """Remove an instance and everything scoped to it.
+
+        `DELETE /api/strategies/{id}` used to only stop the in-memory engine
+        instance, so the row (and its trades, state, ticket history and agent
+        links) came back on the next list/restart — a delete that silently
+        undeletes is worse than no delete at all.
+
+        Trade history is deleted with it: an instance's ledger has no meaning
+        once the instance it belongs to is gone, and leaving orphan rows would
+        let a dead strategy keep feeding portfolio-wide aggregates.
+        """
+        if not self.get_instance(instance_id):
+            return False
+        with self._lock:
+            for table in ("trades", "order_tickets", "state_machine", "agent_instances"):
+                self._conn.execute(f"DELETE FROM {table} WHERE instance_id = ?", [instance_id])
+            self._conn.execute("DELETE FROM instances WHERE id = ?", [instance_id])
+        return True
 
     def set_instance_status(self, instance_id: str, status: str, stop_reason: Optional[str] = None) -> None:
         stopped_at = int(time.time() * 1000) if status == "stopped" else None
@@ -141,11 +290,38 @@ class DataLake:
                 [status, stopped_at, stop_reason, instance_id],
             )
 
+    _INSTANCE_TABLE = "instances"
+
+    def _instance_columns(self) -> List[str]:
+        """Column names in physical order (DESCRIBE is stable across DuckDB versions)."""
+        with self._lock:
+            return [r[0] for r in self._conn.execute(f"DESCRIBE {self._INSTANCE_TABLE}").fetchall()]
+
+    def _instance_rows(self, query: str, args: Optional[list] = None) -> List[Dict[str, Any]]:
+        """SELECT instances by name, never by position."""
+        cols = self._instance_columns()
+        with self._lock:
+            rows = self._conn.execute(query, args or []).fetchall()
+        return [self._row_to_instance(row, cols) for row in rows]
+
     @staticmethod
-    def _row_to_instance(row) -> Dict[str, Any]:
-        cols = ("id", "strategy_type", "name", "symbol", "interval_min", "mode", "status", "params_json", "created_at", "stopped_at", "stop_reason", "initial_balance", "genome_source", "description")
-        d = dict(zip(cols, row))
+    def _row_to_instance(row, columns: Optional[List[str]] = None) -> Dict[str, Any]:
+        # Read by NAME from the cursor, never by position: a migration that adds a
+        # column would otherwise shift every field one slot and turn `program_json`
+        # into `ranked_rank`, corrupting the record (found in review).
+        if columns is not None:
+            d = dict(zip(columns, row))
+        elif hasattr(row, "keys"):  # pragma: no cover - duckdb returns tuples
+            d = {k: row[k] for k in row.keys()}
+        else:  # pragma: no cover - defensive fallback
+            cols = ("id", "strategy_type", "name", "symbol", "interval_min", "mode", "status",
+                    "params_json", "created_at", "stopped_at", "stop_reason", "initial_balance",
+                    "genome_source", "description", "program_json", "ranked_name",
+                    "ranked_name_at", "ranked_rank")
+            d = dict(zip(cols, row))
         d["params"] = json.loads(d.pop("params_json") or "{}")
+        raw = d.pop("program_json", None)
+        d["program"] = json.loads(raw) if raw else None
         return d
 
     # ------------------------------------------------------------------- trades
@@ -242,6 +418,96 @@ class DataLake:
         with self._lock:
             row = self._conn.execute("SELECT balance_usd FROM paper_accounts WHERE mode=?", [mode]).fetchone()
         return float(row[0]) if row else None
+
+    # ------------------------------------------------------------------ agents
+    _AGENT_COLS = (
+        "id", "name", "title", "strategy_type", "strategy_params_json",
+        "avatar_label", "color", "symbol", "backstory", "voice",
+        "personality_json", "source_kind", "source_ref", "source_commit",
+        "extraction_json", "program_json", "created_at", "updated_at", "archived",
+    )
+
+    def _row_to_agent(self, row) -> Dict[str, Any]:
+        d = dict(zip(self._AGENT_COLS, row))
+        d["strategy_params"] = json.loads(d.pop("strategy_params_json") or "{}")
+        d["personality"] = json.loads(d.pop("personality_json") or "{}")
+        d["extraction"] = json.loads(d.pop("extraction_json") or "{}")
+        raw_program = d.pop("program_json", None)
+        d["program"] = json.loads(raw_program) if raw_program else None
+        d["archived"] = bool(d.get("archived"))
+        return d
+
+    def upsert_agent(self, agent: Dict[str, Any]) -> Dict[str, Any]:
+        now = int(time.time() * 1000)
+        existing = self.get_agent(agent["id"]) or {}
+        vals = {
+            "id": agent["id"],
+            "name": agent.get("name", agent["id"]),
+            "title": agent.get("title", ""),
+            "strategy_type": agent.get("strategy_type", ""),
+            "strategy_params_json": json.dumps(agent.get("strategy_params", {})),
+            "avatar_label": agent.get("avatar_label", "AG"),
+            "color": agent.get("color", "#38bdf8"),
+            "symbol": agent.get("symbol", ""),
+            "backstory": agent.get("backstory", ""),
+            "voice": agent.get("voice", ""),
+            "personality_json": json.dumps(agent.get("personality", {})),
+            "source_kind": agent.get("source_kind", "manual"),
+            "source_ref": agent.get("source_ref", ""),
+            "source_commit": agent.get("source_commit", ""),
+            "extraction_json": json.dumps(agent.get("extraction", {})),
+            "program_json": json.dumps(agent["program"]) if agent.get("program") else None,
+            "created_at": existing.get("created_at") or agent.get("created_at") or now,
+            "updated_at": now,
+            "archived": bool(agent.get("archived", existing.get("archived", False))),
+        }
+        cols = list(vals.keys())
+        with self._lock:
+            self._conn.execute(
+                f"INSERT OR REPLACE INTO agents ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+                [vals[c] for c in cols],
+            )
+        return self.get_agent(agent["id"])
+
+    def get_agent(self, agent_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(f"SELECT {','.join(self._AGENT_COLS)} FROM agents WHERE id=?", [agent_id]).fetchone()
+        return self._row_to_agent(row) if row else None
+
+    def list_agents(self, include_archived: bool = False) -> List[Dict[str, Any]]:
+        q = f"SELECT {','.join(self._AGENT_COLS)} FROM agents"
+        if not include_archived:
+            q += " WHERE archived = FALSE"
+        with self._lock:
+            rows = self._conn.execute(q + " ORDER BY created_at ASC").fetchall()
+        return [self._row_to_agent(r) for r in rows]
+
+    def archive_agent(self, agent_id: str) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE agents SET archived=TRUE, updated_at=? WHERE id=?", [int(time.time() * 1000), agent_id])
+
+    def link_agent_instance(self, agent_id: str, instance_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO agent_instances VALUES (?,?,?)",
+                [agent_id, instance_id, int(time.time() * 1000)],
+            )
+
+    def agent_instances(self, agent_id: str) -> List[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT instance_id FROM agent_instances WHERE agent_id=? ORDER BY linked_at ASC", [agent_id]
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def agent_for_instance(self, instance_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {','.join('a.' + c for c in self._AGENT_COLS)} FROM agents a "
+                "JOIN agent_instances ai ON ai.agent_id = a.id WHERE ai.instance_id=?",
+                [instance_id],
+            ).fetchone()
+        return self._row_to_agent(row) if row else None
 
     # ------------------------------------------------------------------ summary
     def summary(self) -> Dict[str, Any]:

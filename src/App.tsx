@@ -6,13 +6,15 @@ import {
   Code2, Sliders, ArrowRight, Radio, Activity, ExternalLink, ShieldCheck,
   TrendingUp, TrendingDown, DollarSign, BarChart3, History, Dna, Layers,
   Wallet, FileSpreadsheet, Database, Archive, ArchiveRestore, GitCommit, Calculator,
-  Coins, ArrowUpRight, Key, Bot
+  Coins, ArrowUpRight, Key, Bot, Trophy
 } from "lucide-react";
 
-import { TradingStrategy, MarketTicker, ExecutionLog, TradeOrder, RunnerMetrics, StrategyPnL, QueueMatrixData, formatTimeframe, KrakenDualCredentialsStatus } from "./types";
+import { AlphaPage, TradingStrategy, MarketTicker, ExecutionLog, TradeOrder, RunnerMetrics, StrategyPnL, QueueMatrixData, formatTimeframe, KrakenDualCredentialsStatus } from "./types";
 import { getLedgerCurrency, getCurrencySymbol } from "./lib/symbolNormalizer";
 import { safeFetchJson, DashboardInitResponse, KrakenStatusResponse, normalizeQueueMatrix } from "./lib/api";
 import MetricsPanel from "./components/MetricsPanel";
+import NavBar from "./components/NavBar";
+import ErrorBoundary from "./components/ErrorBoundary";
 import TerminalPanel from "./components/TerminalPanel";
 import StrategyEditor from "./components/StrategyEditor";
 import AIReviewer from "./components/AIReviewer";
@@ -28,10 +30,11 @@ import { QuantitativeRegimePanel } from "./components/quant/QuantitativeRegimePa
 import { ExecutionRiskPanel } from "./components/quant/ExecutionRiskPanel";
 import { AcademyRegistryPanel } from "./components/quant/AcademyRegistryPanel";
 import { WorkerBotSwarmPanel } from "./components/quant/WorkerBotSwarmPanel";
+import ArenaOverlay from "./components/arena/ArenaOverlay";
 
 export default function App() {
-  // Page Navigation State: 'overview' | 'health' | 'regime' | 'execution' | 'academy' | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues' | 'ledgers' | 'datalake'
-  const [activePage, setActivePage] = useState<'overview' | 'health' | 'regime' | 'execution' | 'academy' | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues' | 'ledgers' | 'datalake'>('overview');
+  // Page Navigation State: 'arena' | 'overview' | 'health' | 'regime' | 'execution' | 'academy' | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues' | 'ledgers' | 'datalake'
+  const [activePage, setActivePage] = useState<AlphaPage>('arena');
 
   const [strategies, setStrategies] = useState<TradingStrategy[]>([]);
   const [selectedStrategy, setSelectedStrategy] = useState<TradingStrategy | null>(null);
@@ -370,7 +373,7 @@ export default function App() {
 
   return (
     <div id="application-container" className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col font-sans">
-      {/* 1. Global Navigation Header with Page Tabs */}
+      {/* 1. Global Navigation Header with Page Tabs (the Arena is a full-bleed broadcast overlay) */}
       <header className="bg-zinc-900 border-b border-zinc-800 px-6 py-3 flex items-center justify-between flex-wrap gap-4 select-none shrink-0 sticky top-0 z-30">
         <div className="flex items-center space-x-6">
           <div className="flex items-center space-x-3">
@@ -388,205 +391,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* Primary View Switcher Tabs */}
-          <nav className="flex items-center bg-zinc-950 p-1 rounded-lg border border-zinc-800/80 shadow-inner flex-wrap gap-1">
-            <button
-              id="nav-tab-overview"
-              onClick={() => setActivePage('overview')}
-              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'overview'
-                  ? 'bg-zinc-800 text-white shadow-sm border border-zinc-700/60'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <LayoutDashboard className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Overview</span>
-            </button>
-
-            <button
-              id="nav-tab-health"
-              onClick={() => setActivePage('health')}
-              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'health'
-                  ? 'bg-blue-950/80 text-blue-300 shadow-sm border border-blue-600/70 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Radio className="w-3.5 h-3.5 text-blue-400" />
-              <span>System Health</span>
-              <span className="bg-blue-900/60 text-blue-300 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase">
-                SSE M00-17
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-regime"
-              onClick={() => setActivePage('regime')}
-              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'regime'
-                  ? 'bg-indigo-950/80 text-indigo-300 shadow-sm border border-indigo-600/70 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Activity className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Regimes &amp; DFA</span>
-              <span className="bg-indigo-900/60 text-indigo-300 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase">
-                M03/10/14
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-execution"
-              onClick={() => setActivePage('execution')}
-              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'execution'
-                  ? 'bg-emerald-950/80 text-emerald-300 shadow-sm border border-emerald-600/70 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              <span>M8 Execution &amp; Risk</span>
-              <span className="bg-emerald-900/60 text-emerald-300 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase">
-                Kelly
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-academy"
-              onClick={() => setActivePage('academy')}
-              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'academy'
-                  ? 'bg-purple-950/80 text-purple-300 shadow-sm border border-purple-600/70 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <ShieldAlert className="w-3.5 h-3.5 text-purple-400" />
-              <span>Academy &amp; Drills</span>
-              <span className="bg-purple-900/60 text-purple-300 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase">
-                85/100
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-orchestrator"
-              onClick={() => setActivePage('orchestrator')}
-              className={`flex items-center space-x-2 px-3 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'orchestrator'
-                  ? 'bg-zinc-800 text-white shadow-sm border border-zinc-700/60'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Code2 className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Orchestrator</span>
-              {metrics?.activeWorkers ? (
-                <span className="bg-emerald-950/90 border border-emerald-700/80 text-emerald-300 text-[10px] px-2 py-0.5 rounded-full font-bold shadow-[0_0_6px_rgba(16,185,129,0.3)] flex items-center space-x-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  <span>{metrics.activeWorkers} active</span>
-                </span>
-              ) : (
-                <span className="bg-zinc-800/90 text-zinc-300 border border-zinc-700/60 text-[10px] px-2 py-0.5 rounded-full font-mono font-medium">
-                  {strategies.length}
-                </span>
-              )}
-            </button>
-
-            <button
-              id="nav-tab-swarm"
-              onClick={() => setActivePage('swarm')}
-              className={`flex items-center space-x-2 px-3 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'swarm'
-                  ? 'bg-cyan-950/90 text-cyan-300 shadow-sm border border-cyan-500/70 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Bot className="w-3.5 h-3.5 text-cyan-400" />
-              <span>The Swarm (Worker Bots)</span>
-              <span className="bg-cyan-950/80 text-cyan-300 border border-cyan-700/60 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping" />
-                <span>Autonomous</span>
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-backtesting"
-              onClick={() => setActivePage('backtesting')}
-              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'backtesting'
-                  ? 'bg-zinc-800 text-white shadow-sm border border-zinc-700/60'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <BarChart3 className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Strategy Backtesting</span>
-              <span className="bg-emerald-950/80 text-emerald-400 border border-emerald-800/60 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider">
-                OHLC
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-genetic-optimizer"
-              onClick={() => setActivePage('genetic')}
-              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'genetic'
-                  ? 'bg-purple-950/60 text-purple-300 shadow-sm border border-purple-700/80 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Dna className="w-3.5 h-3.5 text-purple-400" />
-              <span>Genetic Optimizer</span>
-              <span className="bg-purple-900/70 text-purple-300 border border-purple-700/60 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider">
-                WFO-30/50
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-queue-matrices"
-              onClick={() => setActivePage('queues')}
-              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'queues'
-                  ? 'bg-zinc-800 text-white shadow-sm border border-zinc-700/60'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Layers className="w-3.5 h-3.5 text-amber-400" />
-              <span>Queue Matrices</span>
-              <span className="bg-amber-950/80 text-amber-300 border border-amber-800/60 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider">
-                L2 &amp; L4
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-ledgers"
-              onClick={() => setActivePage('ledgers')}
-              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'ledgers'
-                  ? 'bg-zinc-800 text-white shadow-sm border border-zinc-700/60'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Position Ledgers</span>
-              <span className="bg-emerald-950/80 text-emerald-300 border border-emerald-800/60 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider">
-                Spot &amp; Pro
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-datalake"
-              onClick={() => setActivePage('datalake')}
-              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'datalake'
-                  ? 'bg-cyan-950/70 text-cyan-300 shadow-sm border border-cyan-700/80 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Database className="w-3.5 h-3.5 text-cyan-400" />
-              <span>OHLCV Data Lake</span>
-              <span className="bg-cyan-950/80 text-cyan-300 border border-cyan-800/60 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider">
-                Parquet &amp; DuckDB
-              </span>
-            </button>
-          </nav>
+          <NavBar activePage={activePage} onNavigate={(page) => setActivePage(page)} />
         </div>
 
         {/* Global telemetry stats & Queue Status in header */}
@@ -681,9 +486,14 @@ export default function App() {
       </header>
 
       {/* 2. Main Body Content Switcher with Animation */}
-      <main className="flex-1 overflow-y-auto p-5 sm:p-6">
+      <main className={`flex-1 overflow-y-auto ${activePage === 'arena' ? 'p-0' : 'p-5 sm:p-6'}`}>
+        <ErrorBoundary key={activePage} label={activePage}>
         <AnimatePresence mode="wait">
-          {activePage === 'overview' ? (
+          {activePage === 'arena' ? (
+            <ArenaOverlay
+              onOpenOrchestrator={() => setActivePage('orchestrator')}
+            />
+          ) : activePage === 'overview' ? (
             /* ======================================================== */
             /* PAGE 1: OVERVIEW & TELEMETRY DASHBOARD                   */
             /* ======================================================== */
@@ -1572,6 +1382,7 @@ export default function App() {
             </motion.div>
           )}
         </AnimatePresence>
+        </ErrorBoundary>
       </main>
 
       {/* Global Kraken Dual API Architecture Modal */}

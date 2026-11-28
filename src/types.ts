@@ -3,6 +3,7 @@ export interface TradingStrategy {
   name: string;
   description: string;
   code: string;
+  strategyType?: string;
   status: 'active' | 'inactive' | 'archived' | 'error';
   assetPair: string;
   interval: number; // in minutes (Kraken OHLC timeframe: 1, 5, 15, 30, 60, 240, 1440, etc.)
@@ -39,6 +40,12 @@ export function formatTimeframe(intervalMinutesOrSecs?: number | null): string {
   return `${num}m`;
 }
 
+/** Every top-level view the shell can render. Single source of truth for nav. */
+export type AlphaPage =
+  | 'arena' | 'overview' | 'health' | 'regime' | 'execution' | 'academy'
+  | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues'
+  | 'ledgers' | 'datalake';
+
 export interface MarketTicker {
   pair: string;
   price: number;
@@ -72,6 +79,19 @@ export interface TradeOrder {
   status: 'filled' | 'pending';
   executionMode?: 'paper' | 'live';
   pnl?: number;
+  /** Raw ledger fields passed through by /api/logs and /api/queue-matrices. */
+  instance_id?: string;
+  strategy_id?: string;
+  net_pnl?: number;
+  r_multiple?: number | null;
+  exit_reason?: string;
+  entry_price?: number;
+  exit_price?: number;
+  side?: string;
+  ts_open?: number;
+  ts_close?: number;
+  mfe_pct?: number;
+  mae_pct?: number;
 }
 
 export interface StrategyPnL {
@@ -135,6 +155,7 @@ export interface DailyPnLHeatmapData {
 }
 
 export interface StrategyQueueMatrix {
+  strategyType?: string;
   strategyId: string;
   strategyName: string;
   assetPair: string;

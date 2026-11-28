@@ -45,6 +45,7 @@ class KrakenWebSocketService:
         self.last_message_time: Optional[float] = None
         self.started_at: Optional[float] = None
         self.reconnect_attempts = 0
+        self._last_status_emit = 0.0
         self.last_subscribe_ack: Optional[Dict[str, Any]] = None
         self.last_error: Optional[str] = None
 
@@ -88,7 +89,19 @@ class KrakenWebSocketService:
             if self._stop.is_set():
                 break
             self.reconnect_attempts += 1
-            self._emit("status", {"wsConnected": False, "reconnectAttempt": self.reconnect_attempts})
+            # An unreachable venue must not flood the 512-slot UI log ring: a
+            # failed attempt used to emit two events, so after a few hours the
+            # ring held nothing but "wsConnected: False" and every real
+            # scheduler/trade event had been pushed out. Emit once, then at
+            # most once a minute, always with the running attempt count.
+            now = time.time()
+            if self.reconnect_attempts == 1 or (now - self._last_status_emit) >= 60:
+                self._last_status_emit = now
+                self._emit("warn", {
+                    "wsConnected": False,
+                    "reconnectAttempt": self.reconnect_attempts,
+                    "message": f"Kraken feed unreachable ({self.reconnect_attempts} attempts)",
+                })
             self._stop.wait(backoff)
             backoff = min(backoff * 2, 30.0)
 
@@ -248,9 +261,10 @@ class KrakenWebSocketService:
         self.last_error = str(error)[:200]
 
     def _on_close(self, ws, *_args) -> None:
+        # The run loop owns reconnection *and* reporting. Emitting here as well
+        # doubled every disconnect message in the log ring.
         with self._lock:
             self.connected = False
-        self._emit("status", {"wsConnected": False})
 
     def _emit(self, event: str, data: Any) -> None:
         if self.on_event:

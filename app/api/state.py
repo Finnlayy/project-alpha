@@ -18,6 +18,19 @@ from app.storage.lake import DataLake
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
 
+def _looks_synthetic(rows: list, interval_min: int) -> bool:
+    """True when row spacing rules out a genuine series for this interval."""
+    if len(rows) < 10:
+        return False
+    times = [int(r.get("time") or r.get("ts") or 0) for r in rows]
+    deltas = [(b - a) for a, b in zip(times, times[1:]) if b > a]
+    if not deltas:
+        return True
+    expected = interval_min * 60
+    matching = sum(1 for d in deltas if abs(d - expected) <= max(1, expected * 0.02))
+    return matching / len(deltas) < 0.5
+
+
 class AppState:
     def __init__(self):
         self.settings: Settings = load_settings()
@@ -40,6 +53,7 @@ class AppState:
         )
         self.sessions: SessionService = SessionService(get_session_secret(self.settings).encode("utf-8"), self.settings.session_ttl_seconds)
         self._ws_started = False
+        self.last_candle_trace: list = []
 
     def start_background(self) -> None:
         if not self._ws_started:
@@ -49,31 +63,36 @@ class AppState:
         self.bus.emit("info", "Bootstrap", "backend ready")
 
     def candle_cache(self, symbol: str, interval_min: int, limit: int = 500) -> tuple[list, str]:
-        """(candles, source) — lake cache first, live REST refresh on top.
+        """(candles, source) — lake cache first, live multi-source refresh on top.
 
-        Kraken OHLC envelope: {"error": [], "result": {<pair>: [[t,o,h,l,c,vwap,vol,count], ...], "last": ...}}.
-        Only result[<pair>] holds candles; the "last" key must be skipped.
+        Live refresh walks the provider cascade ported from The Architect
+        (Kraken -> MEXC -> Pionex -> Binance, see app/data/routing.py) so a
+        single dead venue no longer blanks the chart. Only bars a provider
+        actually served are returned; every attempt is recorded in
+        ``self.last_candle_trace`` for the UI to display.
         """
-        from app.kraken.spot_client import KrakenError, KrakenSpotClient
+        from app.data.routing import fetch_candles_cascade
 
-        spot = KrakenSpotClient(self.settings)
-        try:
-            payload = spot.ohlc(KrakenSpotClient.pair_to_native(symbol), interval_min)
-            result = (payload or {}).get("result") or {}
-            natives = [k for k in result.keys() if k != "last"]
-            if natives:
-                native = natives[0]
-                rows = [
-                    {"time": int(r[0]), "open": float(r[1]), "high": float(r[2]), "low": float(r[3]), "close": float(r[4]), "volume": float(r[6]) if len(r) > 6 else 0.0}
-                    for r in result[native]
-                ]
-                if rows:
-                    self.lake.upsert_candles(symbol, interval_min, rows[-limit:])
-                    return rows[-limit:], "api.kraken.com (live)"
-        except KrakenError:
-            pass
+        result = fetch_candles_cascade(self.settings, symbol, interval_min, limit=limit)
+        self.last_candle_trace = result.as_dict()["trace"]
+        if result.ok:
+            self.lake.upsert_candles(symbol, interval_min, result.candles[-limit:])
+            return result.candles[-limit:], f"{result.provider} (live)"
         cached = self.lake.fetch_candles(symbol, interval_min, limit=limit)
-        return cached, "lake cache (stale — Kraken REST unreachable)"
+        if cached:
+            # Say what the lake actually holds. Observed bar spacing that does
+            # not match the requested interval means these bars were not a real
+            # OHLC series (e.g. rows written by an offline replay or a seed
+            # script); calling that a "stale cache" of live data would be a lie
+            # the moment someone charts it.
+            irregular = _looks_synthetic(cached, interval_min)
+            if irregular:
+                return cached, (
+                    "lake cache (bars are NOT a real OHLC series: observed spacing "
+                    f"does not match {interval_min}m — offline replay/seed data)"
+                )
+            return cached, "lake cache (stale — all live providers unreachable)"
+        return [], "unavailable (no live provider and lake empty)"
 
     def market_tickers(self):
         return self.ws.get_tickers()
