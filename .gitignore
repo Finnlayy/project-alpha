@@ -12,3 +12,6 @@ dist/
 *.parquet
 *.tmp
 .DS_Store
+
+# scratch bundles produced by the leaderboard DOM test
+/tmp-board/
