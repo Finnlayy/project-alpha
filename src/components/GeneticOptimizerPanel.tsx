@@ -17,7 +17,8 @@ import {
   GeneticOptimizationResult, 
   GenerationHistoryPoint,
   TradingStrategy,
-  GeneticChromosome 
+  GeneticChromosome,
+  CounterfactualReplayResult
 } from "../types";
 
 interface GeneticOptimizerPanelProps {
@@ -63,6 +64,9 @@ export function GeneticOptimizerPanel({
   // Deployment UI feedback state
   const [deploying, setDeploying] = useState(false);
   const [deploySuccess, setDeploySuccess] = useState<string | null>(null);
+  const [deployError, setDeployError] = useState<string | null>(null);
+  const [replayResult, setReplayResult] = useState<CounterfactualReplayResult | null>(null);
+  const [isRunningReplay, setIsRunningReplay] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
   // Find active baseline strategy object if one is selected
@@ -123,6 +127,8 @@ export function GeneticOptimizerPanel({
     setProgressGen(0);
     setProgressPercent(0);
     setDeploySuccess(null);
+    setDeployError(null);
+    setReplayResult(null);
 
     // Simulated progress animation ticks while server runs 50 generations
     const intervalTick = setInterval(() => {
@@ -154,6 +160,9 @@ export function GeneticOptimizerPanel({
       setProgressPercent(100);
       setOptimizationResult(result);
       setSelectedIndividual(result.bestIndividual);
+      if (result.counterfactualReplay) {
+        setReplayResult(result.counterfactualReplay);
+      }
     } catch (err: any) {
       console.error("Optimization failed:", err);
     } finally {
@@ -162,11 +171,42 @@ export function GeneticOptimizerPanel({
     }
   };
 
+  const handleRunCounterfactualReplay = async (individual: GeneticIndividual) => {
+    if (!individual) return;
+    setIsRunningReplay(true);
+    try {
+      const res = await fetch("/api/genetic/counterfactual-replay", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          assetPair: config.assetPair,
+          interval: config.interval,
+          candleCount: config.candleCount,
+          initialBalance: config.initialBalance,
+          feePercent: config.feePercent,
+          slippagePercent: config.slippagePercent,
+          genes: individual.genes,
+          baselineGenes: optimizationResult?.baselineIndividual?.genes,
+          baselineStrategyId: config.baselineStrategyId,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setReplayResult(data);
+      }
+    } catch (err) {
+      console.error("Counterfactual replay failed:", err);
+    } finally {
+      setIsRunningReplay(false);
+    }
+  };
+
   // Deploy Evolved Strategy directly into Kraken Strategy Orchestrator
   const handleDeployToOrchestrator = async (individual: GeneticIndividual, autoActivate: boolean = true) => {
     if (!individual) return;
     setDeploying(true);
     setDeploySuccess(null);
+    setDeployError(null);
 
     try {
       const isSeeded = config.baselineStrategyId && config.baselineStrategyId !== 'none';
@@ -185,15 +225,20 @@ export function GeneticOptimizerPanel({
           interval: config.interval,
           strategyName: evolvedName,
           autoActivate,
-          baselineStrategyId: isSeeded ? config.baselineStrategyId : undefined
+          baselineStrategyId: isSeeded ? config.baselineStrategyId : undefined,
+          nTrials: (config.populationSize || 30) * (config.maxGenerations || 50),
         })
       });
 
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error("Failed to deploy evolved strategy.");
+        const detail = typeof data.detail === "string"
+          ? data.detail
+          : data.detail?.message || (Array.isArray(data.detail?.reasons) ? data.detail.reasons.join(" · ") : "Failed to deploy evolved strategy.");
+        setDeployError(detail);
+        return;
       }
 
-      const data = await res.json();
       if (data.archivedStrategy) {
         setDeploySuccess(`✨ Deployed evolved v${data.strategy.version || nextVersion} strategy "${data.strategy.name}" and archived ancestor "${data.archivedStrategy.name}"!`);
       } else {
@@ -211,6 +256,7 @@ export function GeneticOptimizerPanel({
       }, 1200);
     } catch (err: any) {
       console.error("Deployment error:", err);
+      setDeployError(err?.message || "Deployment request failed.");
     } finally {
       setDeploying(false);
     }
@@ -618,6 +664,14 @@ export function GeneticOptimizerPanel({
             </span>
           </div>
         )}
+
+        {/* WFO / DSR Deployment Rejection Banner */}
+        {deployError && (
+          <div className="mt-3 p-2.5 bg-rose-950/70 border border-rose-800/80 rounded-lg flex items-center space-x-2 text-xs font-mono text-rose-300">
+            <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0" />
+            <span>{deployError}</span>
+          </div>
+        )}
       </div>
 
       {/* 2. Top Metric Scorecards & Baseline Comparison */}
@@ -786,6 +840,98 @@ export function GeneticOptimizerPanel({
             <span className="text-[10px] font-mono text-purple-400">
               Ready for Orchestrator
             </span>
+          </div>
+        </div>
+
+        {/* WFO/DSR Gate & Counterfactual Replay Card (Blueprint v1.2.0) */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          {/* WFO / DSR Promotion Gate */}
+          {(selectedIndividual?.wfoGate || optimizationResult.wfoGate) && (() => {
+            const gate = selectedIndividual?.wfoGate || optimizationResult.wfoGate!;
+            return (
+              <div className={`p-3.5 rounded-lg border font-mono text-xs ${
+                gate.passed
+                  ? "bg-emerald-950/30 border-emerald-800/60"
+                  : "bg-amber-950/30 border-amber-800/60"
+              }`}>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center gap-2">
+                    <Shield className={`w-4 h-4 ${gate.passed ? "text-emerald-400" : "text-amber-400"}`} />
+                    <span className="font-bold uppercase tracking-wider text-zinc-100">
+                      WFO / DSR Promotion Gate
+                    </span>
+                  </div>
+                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                    gate.passed
+                      ? "bg-emerald-950 text-emerald-300 border-emerald-700"
+                      : "bg-amber-950 text-amber-300 border-amber-700"
+                  }`}>
+                    {gate.passed ? "PASSED (DSR ≥ 0.95)" : "BLOCKED"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-2 text-[11px] text-zinc-300">
+                  <div><span className="text-zinc-500 block text-[9px]">IS DSR</span><strong>{gate.isDsr.toFixed(3)}</strong></div>
+                  <div><span className="text-zinc-500 block text-[9px]">OOS DSR</span><strong>{gate.oosDsr.toFixed(3)}</strong></div>
+                  <div><span className="text-zinc-500 block text-[9px]">IS / OOS Trades</span><strong>{gate.isTrades} / {gate.oosTrades}</strong></div>
+                  <div><span className="text-zinc-500 block text-[9px]">OOS Sharpe</span><strong>{(gate.oosSharpeRatio ?? 0).toFixed(2)}</strong></div>
+                </div>
+                {!gate.passed && gate.reasons?.length > 0 && (
+                  <div className="mt-2 text-[10px] text-amber-300">
+                    {gate.reasons.join(" · ")}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Counterfactual Replay Panel */}
+          <div className="p-3.5 rounded-lg border border-zinc-800 bg-zinc-900/90 font-mono text-xs">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="flex items-center gap-2">
+                <Compass className="w-4 h-4 text-cyan-400" />
+                <span className="font-bold uppercase tracking-wider text-zinc-100">
+                  Counterfactual Replay (Baseline vs Candidate)
+                </span>
+              </div>
+              <button
+                onClick={() => handleRunCounterfactualReplay(selectedIndividual || optimizationResult.bestIndividual)}
+                disabled={isRunningReplay}
+                className="px-2.5 py-1 rounded bg-cyan-950/70 hover:bg-cyan-900/70 border border-cyan-700/60 text-cyan-300 text-[10px] font-bold flex items-center gap-1"
+              >
+                <RefreshCw className={`w-3 h-3 ${isRunningReplay ? "animate-spin" : ""}`} />
+                Replay Selected
+              </button>
+            </div>
+            {replayResult ? (
+              <div className="grid grid-cols-4 gap-2 text-[11px]">
+                <div>
+                  <span className="text-zinc-500 block text-[9px]">Return Delta</span>
+                  <strong className={replayResult.deltas.returnDeltaPercent >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                    {replayResult.deltas.returnDeltaPercent >= 0 ? "+" : ""}{replayResult.deltas.returnDeltaPercent}%
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block text-[9px]">Sharpe Delta</span>
+                  <strong className={replayResult.deltas.sharpeDelta >= 0 ? "text-cyan-300" : "text-rose-400"}>
+                    {replayResult.deltas.sharpeDelta >= 0 ? "+" : ""}{replayResult.deltas.sharpeDelta}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block text-[9px]">Max DD Delta</span>
+                  <strong className="text-zinc-200">
+                    {replayResult.deltas.drawdownDeltaPercent >= 0 ? "+" : ""}{replayResult.deltas.drawdownDeltaPercent}%
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block text-[9px]">Candidate PF</span>
+                  <strong className="text-purple-300">{replayResult.candidateSummary?.profitFactor ?? "—"}</strong>
+                </div>
+              </div>
+            ) : (
+              <div className="text-[11px] text-zinc-500">
+                Click Replay Selected to compare candidate genome against baseline over the same historical window.
+              </div>
+            )}
           </div>
         </div>
       </div>

@@ -36,6 +36,8 @@ class AppState:
         self.settings: Settings = load_settings()
         self.lake: DataLake = DataLake(self.settings.db_path)
         self.bus: LogBus = LogBus(capacity=512)
+        self.bus.preload(self.lake.recent_events(limit=self.bus.capacity))
+        self.bus.set_persist_fn(self.lake.log_event)
 
         def _ws_event(event: str, data: Any) -> None:
             import json as _json

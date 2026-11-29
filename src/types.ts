@@ -555,6 +555,47 @@ export interface GeneticChromosome {
   riskPerTradePercent: number; // 0.5% - 5.0%
 }
 
+export interface WfoDsrGateResult {
+  passed: boolean;
+  dsrThreshold?: number;
+  isDsr: number;
+  oosDsr: number;
+  isTrades: number;
+  oosTrades: number;
+  isReturnPercent?: number;
+  oosReturnPercent?: number;
+  oosSharpeRatio?: number;
+  reasons: string[];
+}
+
+export interface CounterfactualReplayResult {
+  ok?: boolean;
+  candlesUsed?: number;
+  baselineSummary: BacktestSummary;
+  candidateSummary: BacktestSummary;
+  baselineZones?: Record<string, number>;
+  candidateZones?: Record<string, number>;
+  deltas: {
+    returnDeltaPercent: number;
+    netPnlDeltaUSD?: number;
+    sharpeDelta: number;
+    dsrDelta?: number;
+    drawdownDeltaPercent: number;
+    winRateDelta: number;
+    profitFactorDelta?: number;
+    tradesDelta: number;
+  };
+  ledgerComparison?: {
+    windowStartMs: number;
+    windowEndMs: number;
+    realTradesInWindow: number;
+    realNetPnlUSD: number;
+    realWinRate: number;
+    counterfactualNetPnlUSD: number;
+    counterfactualVsRealDeltaUSD: number;
+  } | null;
+}
+
 export interface GeneticIndividual {
   id: string;
   generation: number;
@@ -571,6 +612,7 @@ export interface GeneticIndividual {
   rank: number;
   isSurvivor: boolean;
   isBaselineSeed?: boolean;
+  wfoGate?: WfoDsrGateResult;
 }
 
 export interface GeneticConfig {
@@ -618,6 +660,8 @@ export interface GeneticOptimizationResult {
   baselineStrategyId?: string;
   baselineStrategyName?: string;
   baselineIndividual?: GeneticIndividual;
+  wfoGate?: WfoDsrGateResult;
+  counterfactualReplay?: CounterfactualReplayResult;
   baselineComparison?: {
     returnDelta: number;
     sharpeDelta: number;
