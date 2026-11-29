@@ -72,6 +72,10 @@ export const NAV_TABS: NavTab[] = [
     badgeClass: "bg-amber-950/80 text-amber-300",
   },
   {
+    id: "show", page: "show", label: "Live Trading Show", badge: "PAPER", icon: "Activity",
+    activeClass: "bg-cyan-950 text-cyan-200 border border-cyan-700", iconClass: "text-cyan-400", badgeClass: "text-cyan-200",
+  },
+  {
     id: "academy",
     page: "academy",
     label: "Academy & Drills",

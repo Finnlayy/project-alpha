@@ -6,12 +6,15 @@ Run:  ALPHA_DATA_DIR=data uvicorn app.main:app --host 0.0.0.0 --port 8000
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import asyncio
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router
 from app.api.state import AppState
+from app.arena.show import setup as setup_show
+from app.arena.show_youtube import YouTubeChatConnector
 
 
 @asynccontextmanager
@@ -19,10 +22,26 @@ async def lifespan(app: FastAPI):
     state = AppState()
     state.start_background()
     app.state.alpha = state
-    yield
-    state.propfirm_watchdog.stop()
-    state.ws.stop()
-    state.lake.close()
+    stop = asyncio.Event()
+    tasks = []
+    try:
+        try:
+            show = await asyncio.to_thread(setup_show, state)
+            app.state.show = show
+            connector = YouTubeChatConnector.from_env(show.inbox)
+            tasks.append(asyncio.create_task(show.run(stop)))
+            if connector:
+                tasks.append(asyncio.create_task(connector.run(stop)))
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Live show unavailable; execution continues")
+        yield
+    finally:
+        stop.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        state.propfirm_watchdog.stop()
+        state.ws.stop()
+        state.lake.close()
 
 
 app = FastAPI(
@@ -41,6 +60,14 @@ app.add_middleware(
 )
 
 app.include_router(router)
+
+
+@app.get("/api/show")
+def live_show(request: Request):
+    show = getattr(request.app.state, "show", None)
+    if show is None:
+        raise HTTPException(503, "Live show unavailable")
+    return show.snapshot
 
 
 @app.get("/api/health")

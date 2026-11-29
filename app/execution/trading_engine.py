@@ -533,6 +533,8 @@ class TradingEngine:
             "params": dict(rt.params),
             "order_ticket": summary,
             "order_id": None,
+            "show_leverage": sizing.leverage,
+            "show_signals": decision.get("trigger_indicators") or (),
         }
         self.bus.emit(
             "trade", "Execution",

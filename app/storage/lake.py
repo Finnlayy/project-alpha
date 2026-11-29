@@ -468,6 +468,30 @@ class DataLake:
         cols = ("id", "instance_id", "strategy_id", "mode", "pair", "side", "entry_time", "exit_time", "entry_price", "exit_price", "amount", "notional_usd", "fee_usd", "funding_usd", "gross_pnl", "net_pnl", "mfe_pct", "mae_pct", "exit_reason", "r_multiple", "zone", "ts_open", "ts_close")
         return [dict(zip(cols, r)) for r in rows]
 
+    def show_candles(self, symbol: str, interval_min: int) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, open, high, low, close FROM candles WHERE symbol=? AND interval_min=? ORDER BY ts DESC LIMIT 64",
+                [symbol, interval_min],
+            ).fetchall()
+        return [dict(zip(("time", "open", "high", "low", "close"), row)) for row in reversed(rows)]
+
+    def show_closed(self, since_ms: int, pending: list[str]) -> list[dict]:
+        """Bounded recent paper closes and exact Academy outcome matches."""
+        fields = ("id", "instance_id", "pair", "side", "entry_price", "net_pnl", "exit_reason", "ts_close")
+        projection = ", ".join(fields)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {projection} FROM trades WHERE mode='paper' AND ts_close>=? ORDER BY ts_close DESC LIMIT 256",
+                [since_ms],
+            ).fetchall()
+            if pending:
+                rows.extend(self._conn.execute(
+                    f"SELECT {projection} FROM trades WHERE mode='paper' AND id IN (SELECT unnest(?))",
+                    [pending],
+                ).fetchall())
+        return [dict(zip(fields, row)) for row in {row[0]: row for row in rows}.values()]
+
     # -------------------------------------------------------------------- vault
     def sweep_vault(self, entry_id: str, strategy_id: str, amount_usd: float, balance_snapshot: float, vtype: str = "PROFIT_SWEEP") -> None:
         with self._lock:

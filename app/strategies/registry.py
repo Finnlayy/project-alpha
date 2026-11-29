@@ -45,20 +45,22 @@ class EMA_TREND_RSI(Strategy):
             if rsi_v < params["rsi_entry_max"]:
                 return {
                     "target": 1.0 * rf,
+                    "trigger_indicators": [f"EMA fast={ef:.8g}, slow={es:.8g}", f"RSI={rsi_v:.8g}"],
                     "stop": price - params["atr_stop_mult"] * atr_v,
                     "take_profit": price + params["atr_tp_mult"] * atr_v,
                 }
             if rsi_v < params["rsi_exit"]:
                 return {"target": 0.0}  # weak momentum: stand down
-            return {"target": 0.4 * rf}  # strong trend, reduced fresh entries
+            return {"target": 0.4 * rf, "trigger_indicators": [f"EMA fast={ef:.8g}, slow={es:.8g}"]}  # strong trend, reduced fresh entries
         elif ef < es:  # downtrend bias
             if rsi_v > 100 - params["rsi_entry_max"]:
                 return {
                     "target": -1.0 * rf,
+                    "trigger_indicators": [f"EMA fast={ef:.8g}, slow={es:.8g}", f"RSI={rsi_v:.8g}"],
                     "stop": price + params["atr_stop_mult"] * atr_v,
                     "take_profit": price - params["atr_tp_mult"] * atr_v,
                 }
-            return {"target": -0.4 * rf}
+            return {"target": -0.4 * rf, "trigger_indicators": [f"EMA fast={ef:.8g}, slow={es:.8g}"]}
         return {"target": 0.0}
 
 
@@ -100,12 +102,14 @@ class MEAN_REVERSION_ZSCORE(Strategy):
         if z <= -z_entry:
             return {
                 "target": 1.0 * rf,
+                "trigger_indicators": [f"Z-Score={z:.8g} (Schwelle: ±{z_entry:.8g})"],
                 "stop": price - params["atr_stop_mult"] * atr_v,
                 "take_profit": mean,
             }
         if z >= z_entry:
             return {
                 "target": -1.0 * rf,
+                "trigger_indicators": [f"Z-Score={z:.8g} (Schwelle: ±{z_entry:.8g})"],
                 "stop": price + params["atr_stop_mult"] * atr_v,
                 "take_profit": mean,
             }
@@ -149,12 +153,14 @@ class DONCHIAN_BREAKOUT(Strategy):
         if price > high_ch and mom > params["mom_threshold"]:
             return {
                 "target": 1.0 * rf,
+                "trigger_indicators": [f"Donchian {low_ch:.8g}–{high_ch:.8g}", f"Momentum={mom:.8g}"],
                 "stop": price - params["atr_stop_mult"] * atr_v,
                 "take_profit": None,
             }
         if price < low_ch and mom < -params["mom_threshold"]:
             return {
                 "target": -1.0 * rf,
+                "trigger_indicators": [f"Donchian {low_ch:.8g}–{high_ch:.8g}", f"Momentum={mom:.8g}"],
                 "stop": price + params["atr_stop_mult"] * atr_v,
                 "take_profit": None,
             }
