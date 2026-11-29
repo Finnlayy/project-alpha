@@ -21,7 +21,7 @@ from app.api.state import AppState
 from app.backtest.engine import BacktestConfig, run_backtest
 from app.crypto.webauthn import WebAuthnError
 from app.kraken.spot_client import KrakenError
-from app.optimizer.genetic import GeneticOptimizer
+from app.optimizer.genetic import GeneticOptimizer, evaluate_wfo_dsr_gate, run_counterfactual_replay
 from app.optimizer.fitness import evaluate_fitness
 from app.quant import indicators as ta
 from app.quant.hurst import hurst_dfa, hurst_regime
@@ -954,7 +954,8 @@ def _leaderboard_entries(app: AppState, limit: int = LEADERBOARD_LIMIT,
     if mint_names:
         arena_board.mint_names(entries, app.lake, limit=limit)
     for entry in entries:
-        record = app.lake.get_instance(entry.row["strategyId"]) or {}
+        iid = entry.row["strategyId"]
+        record = app.lake.get_instance(iid) or {}
         entry.row["rankedName"] = entry.row.get("rankedName") or record.get("ranked_name")
         if not entry.row["rankedName"]:
             # never traded (or not yet qualified): the raw name, marked unproven
@@ -962,6 +963,23 @@ def _leaderboard_entries(app: AppState, limit: int = LEADERBOARD_LIMIT,
         entry.row["displayName"] = entry.row.get("rankedName") or entry.row.get("strategyName")
         entry.row["rankedNameAt"] = record.get("ranked_name_at")
         entry.row["evaluation"] = entry.metrics.as_dict()
+        # Persist leaderboard snapshot when rank or minted name changes (traded agents only)
+        if entry.metrics.trades > 0 and entry.on_board:
+            prev_hist = app.lake.leaderboard_history(instance_id=iid, limit=1)
+            prev_rank = prev_hist[0]["rank"] if prev_hist else None
+            if prev_rank != entry.rank:
+                app.lake.record_leaderboard_snapshot(
+                    iid,
+                    entry.rank,
+                    entry.score_value(),
+                    entry.metrics.realized_r,
+                    entry.metrics.net_pnl,
+                    entry.metrics.trades,
+                    ranked_name=entry.row.get("rankedName"),
+                    reason="FIRST_PROMOTION" if prev_rank is None else "RANK_CHANGE",
+                )
+            entry.row["previousRank"] = prev_rank
+            entry.row["rankChange"] = (prev_rank - entry.rank) if prev_rank is not None else 0
     return entries
 
 
@@ -1038,6 +1056,14 @@ def leaderboard_debug(request: Request):
         "engineInstances": len(running),
         "agents": rows[:50],
     }
+
+
+@router.get("/api/leaderboard/history")
+def leaderboard_history(request: Request, instanceId: Optional[str] = None, limit: int = 100):
+    """Historical rank transitions & first promotions from DuckDB."""
+    app = _app(request)
+    rows = app.lake.leaderboard_history(instance_id=instanceId, limit=min(max(1, int(limit)), 500))
+    return {"snapshots": rows, "count": len(rows)}
 
 
 @router.get("/api/leaderboard")
@@ -1391,6 +1417,25 @@ def strategies_restore(request: Request, sid: str):
 
 
 # --------------------------------------------------------------------- logs
+@router.get("/api/events")
+def persisted_events(
+    request: Request,
+    limit: int = 200,
+    level: Optional[str] = None,
+    module: Optional[str] = None,
+    strategyId: Optional[str] = None,
+):
+    """Persisted engine events from DuckDB `events` table."""
+    app = _app(request)
+    rows = app.lake.recent_events(
+        limit=min(max(1, int(limit)), 1000),
+        level=level,
+        module=module,
+        strategy_id=strategyId,
+    )
+    return {"events": rows, "count": len(rows)}
+
+
 @router.get("/api/logs")
 def logs(request: Request):
     import resource as _res
@@ -1838,21 +1883,85 @@ async def genetic_run(request: Request):
     if len(candles) < 600:
         raise HTTPException(status_code=424, detail=f"only {len(candles)} real candles — walk-forward needs >= 600")
 
-    strat_row = app.lake.get_instance(body.get("baselineStrategyId") or "") if body.get("baselineStrategyId") else None
+    baseline_id = body.get("baselineStrategyId") or ""
+    strat_row = app.lake.get_instance(baseline_id) if baseline_id else None
     strategy_type = (strat_row or {}).get("strategy_type") or body.get("strategyType") or "EMA_TREND_RSI"
     if strategy_type not in REGISTRY:
         raise HTTPException(status_code=422, detail=f"unknown strategy type {strategy_type}")
     strategy = get_strategy(strategy_type)
+    baseline_genes = (strat_row or {}).get("params") or None
+    baseline_trades = app.lake.trades_for(instance_id=baseline_id, limit=10_000) if baseline_id else None
 
     cfg = BacktestConfig(initial_balance_usd=10000.0, bar_minutes=interval, max_leverage=3.0)
     result = GeneticOptimizer(strategy, seed=int(body.get("seed") or 42)).run(
-        candles, cfg, population_size=pop, generations=max_gens, n_trials=max(2, pop * max_gens), survivors=survivors
+        candles,
+        cfg,
+        population_size=pop,
+        generations=max_gens,
+        n_trials=max(2, pop * max_gens),
+        survivors=survivors,
+        baseline_genes=baseline_genes,
+        baseline_trades=baseline_trades,
     )
     if not result.get("ok"):
         raise HTTPException(status_code=422, detail=result.get("error"))
     result["dataSource"] = source
     result["pair"] = pair
     return result
+
+
+@router.post("/api/genetic/counterfactual-replay")
+async def genetic_counterfactual(request: Request):
+    """Compare an evolved candidate genome against a baseline strategy on real candles."""
+    app = _app(request)
+    body = await request.json()
+    pair = body.get("assetPair") or "BTC/USD"
+    interval = int(body.get("interval") or app.settings.default_interval)
+    count = int(body.get("candleCount") or 2400)
+    candidate_genes = (
+        body.get("genes")
+        or body.get("candidateGenes")
+        or (body.get("individual") or {}).get("genes")
+        or {}
+    )
+    if not candidate_genes:
+        raise HTTPException(status_code=422, detail="candidate genes required")
+
+    baseline_id = body.get("baselineStrategyId") or ""
+    strat_row = app.lake.get_instance(baseline_id) if baseline_id else None
+    strategy_type = (strat_row or {}).get("strategy_type") or body.get("strategyType") or "EMA_TREND_RSI"
+    if strategy_type not in REGISTRY:
+        raise HTTPException(status_code=422, detail=f"unknown strategy type {strategy_type}")
+    strategy = get_strategy(strategy_type)
+
+    candles, source = _backtest_candles(app, pair, interval, count)
+    if len(candles) < 300:
+        raise HTTPException(status_code=424, detail=f"only {len(candles)} real candles — counterfactual replay needs >= 300")
+
+    baseline_genes = body.get("baselineGenes") or (strat_row or {}).get("params") or strategy.default_params()
+    baseline_trades = app.lake.trades_for(instance_id=baseline_id, limit=10_000) if baseline_id else None
+    n_trials = max(2, int(body.get("nTrials") or 250))
+    cfg = BacktestConfig(initial_balance_usd=10000.0, bar_minutes=interval, max_leverage=3.0)
+
+    replay = run_counterfactual_replay(
+        strategy,
+        candidate_genes,
+        baseline_genes,
+        candles,
+        cfg,
+        pair=pair,
+        n_trials=n_trials,
+        baseline_trades=baseline_trades,
+    )
+    if not replay.get("ok"):
+        raise HTTPException(status_code=422, detail=replay.get("error"))
+    split = int(len(candles) * 0.7)
+    is_bt = run_backtest(strategy, strategy.clamp_genes(candidate_genes), candles[:split], cfg, pair=pair, n_trials=n_trials)
+    oos_bt = run_backtest(strategy, strategy.clamp_genes(candidate_genes), candles[split:], cfg, pair=pair, n_trials=n_trials)
+    replay["wfoGate"] = evaluate_wfo_dsr_gate(is_bt.summary if is_bt.ok else None, oos_bt.summary if oos_bt.ok else None)
+    replay["dataSource"] = source
+    replay["pair"] = pair
+    return replay
 
 
 @router.post("/api/genetic/deploy-to-orchestrator")
@@ -1863,7 +1972,64 @@ async def genetic_deploy(request: Request):
     genes = individual.get("genes") or individual.get("parameters") or {}
     if not genes:
         raise HTTPException(status_code=422, detail="no genome provided")
-    strategy_type = body.get("strategyType") or (app.lake.get_instance(body.get("baselineStrategyId") or "") or {}).get("strategy_type") or "EMA_TREND_RSI"
+
+    baseline_id = body.get("baselineStrategyId") or ""
+    strat_row = app.lake.get_instance(baseline_id) if baseline_id else None
+    strategy_type = body.get("strategyType") or (strat_row or {}).get("strategy_type") or "EMA_TREND_RSI"
+    if strategy_type not in REGISTRY:
+        raise HTTPException(status_code=422, detail=f"unknown strategy type {strategy_type}")
+
+    # WFO + DSR > 95% gate before Shadow / Orchestrator deployment (Blueprint v1.2.0)
+    enforce_gate = bool(body.get("enforceWfoGate"))
+    bypass_gate = bool(body.get("bypassWfoGate"))
+    gate = individual.get("wfoGate")
+    if gate is None and isinstance(individual.get("inSampleSummary"), dict):
+        gate = evaluate_wfo_dsr_gate(
+            individual.get("inSampleSummary"),
+            individual.get("outOfSampleSummary"),
+        )
+    if enforce_gate and gate is None:
+        pair = body.get("assetPair") or "BTC/USD"
+        interval = int(body.get("interval") or app.settings.default_interval)
+        candles, _ = _backtest_candles(app, pair, interval, int(body.get("candleCount") or 2400))
+        if len(candles) < 300:
+            raise HTTPException(status_code=424, detail=f"only {len(candles)} candles — WFO/DSR gate requires >= 300")
+        strategy = get_strategy(strategy_type)
+        cfg = BacktestConfig(initial_balance_usd=10000.0, bar_minutes=interval, max_leverage=3.0)
+        split = int(len(candles) * 0.7)
+        n_trials = max(2, int(body.get("nTrials") or 250))
+        is_bt = run_backtest(strategy, strategy.clamp_genes(genes), candles[:split], cfg, pair=pair, n_trials=n_trials)
+        oos_bt = run_backtest(strategy, strategy.clamp_genes(genes), candles[split:], cfg, pair=pair, n_trials=n_trials)
+        gate = evaluate_wfo_dsr_gate(is_bt.summary if is_bt.ok else None, oos_bt.summary if oos_bt.ok else None)
+
+    if not bypass_gate and isinstance(gate, dict) and not gate.get("passed", True):
+        raise HTTPException(
+            status_code=422,
+            detail=f"WFO/DSR gate rejected deployment: {'; '.join(gate.get('reasons') or ['DSR/WFO criteria not met'])}",
+        )
+
+    if baseline_id and baseline_id in app.engine.m8.states:
+        try:
+            st = app.engine.m8.record_ga_recalibration(baseline_id)
+            app.lake.upsert_state(
+                baseline_id,
+                st.status,
+                st.base_budget_usd,
+                st.current_budget_usd,
+                st.consecutive_losses,
+                st.budget_multiplier,
+                consecutive_low_pf_days=st.consecutive_low_pf_days,
+                shadow_trades_count=st.shadow_trades_count,
+                shadow_wins=st.shadow_wins,
+                last_eod_date=st.last_eod_date,
+                quarantined_at=st.quarantined_at,
+                last_recalibrated_at=st.last_recalibrated_at,
+                retired_at=st.retired_at,
+            )
+            app.bus.emit("info", "M8Recalibration", f"GA recalibration recorded for {baseline_id}", baseline_id)
+        except ValueError as e:
+            app.bus.emit("warn", "M8Recalibration", str(e), baseline_id)
+
     row = app.engine.start_instance(
         strategy_type=strategy_type,
         name=body.get("strategyName") or f"Evolved {strategy_type}",
@@ -1873,7 +2039,7 @@ async def genetic_deploy(request: Request):
         mode="paper",
         genome_source=f"genetic-optimizer sharpe={individual.get('sharpeRatio')} win={individual.get('winRate')}",
     )
-    return {"success": True, "strategy": _instance_to_strategy_view(row)}
+    return {"success": True, "strategy": _instance_to_strategy_view(row), "wfoGate": gate}
 
 
 # -------------------------------------------------------------------- quant
@@ -2139,12 +2305,14 @@ def telemetry_stream(request: Request):
 @router.get("/api/quant/watchdog/buffered-events")
 def watchdog_events(request: Request):
     app = _app(request)
+    persisted = app.lake.recent_events(limit=50)
     return {
         "events": app.bus.buffer()[-50:],
         "capacity": app.bus.capacity,
         "count": len(app.bus.buffer()),
+        "persistedCount": len(persisted),
         "fillPercentage": app.bus.fill_percent(),
-        "policy": "RING_BUFFER_REAL",
+        "policy": "RING_BUFFER_PERSISTED",
         "heartbeatHealthy": True,
         "dropped": app.bus.dropped,
     }
@@ -2502,9 +2670,14 @@ async def lake_resample(request: Request):
 def lake_query(request: Request, symbol: str = "BTC/USD", limit: int = 100):
     app = _app(request)
     rows = app.lake.fetch_candles(symbol, app.settings.default_interval, limit=limit)
-    if not rows:
-        raise HTTPException(status_code=404, detail=f"no candles for {symbol} in lake (run /api/lake/sync)")
-    return {"symbol": symbol, "interval": app.settings.default_interval, "rows": rows[-limit:][::-1]}
+    ordered = rows[-limit:][::-1] if rows else []
+    return {
+        "symbol": symbol,
+        "interval": app.settings.default_interval,
+        "rows": ordered,
+        "records": ordered,
+        "empty": len(ordered) == 0,
+    }
 
 
 # -------------------------------------------------------------------- auth
@@ -2818,6 +2991,52 @@ async def cli_command(request: Request):
     return {"success": p.returncode == 0, "stdout": p.stdout, "stderr": p.stderr}
 
 
+@router.get("/api/vault/ledger")
+def vault_ledger(request: Request, strategyId: Optional[str] = None, limit: int = 200):
+    """Vault profit sweeps and synchronized strategy_budgets from DuckDB."""
+    app = _app(request)
+    return {
+        "vaultTotal": round(app.lake.vault_total(), 4),
+        "entries": app.lake.vault_entries(strategy_id=strategyId, limit=min(max(1, int(limit)), 1000)),
+        "budgets": app.lake.list_strategy_budgets(),
+    }
+
+
+@router.get("/api/quant/m8/eod-status")
+def m8_eod_status(request: Request):
+    """Return all strategy_budgets + M8 EOD/retirement status."""
+    app = _app(request)
+    from app.execution.M8StateEngine import RETIRED_SHADOW_WINDOW_MS
+
+    budgets = app.lake.list_strategy_budgets()
+    now_ms = int(time.time() * 1000)
+    enriched = []
+    for b in budgets:
+        item = dict(b)
+        if b.get("status") == "QUARANTINED":
+            ref_ts = max(b.get("quarantined_at") or 0, b.get("last_recalibrated_at") or 0)
+            if ref_ts > 0:
+                remaining_ms = max(0, RETIRED_SHADOW_WINDOW_MS - (now_ms - ref_ts))
+                item["retireCountdownHours"] = round(remaining_ms / 3_600_000.0, 1)
+        enriched.append(item)
+    return {
+        "vaultTotal": round(app.lake.vault_total(), 4),
+        "budgets": enriched,
+        "retiredWindowDays": 28,
+    }
+
+
+@router.post("/api/quant/m8/eod-evaluate")
+async def m8_eod_evaluate(request: Request):
+    """Run EOD profit-factor evaluation and 4-week RETIRED checks over DuckDB trades."""
+    app = _app(request)
+    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    as_of_date = body.get("asOfDate")
+    from app.execution.eod import run_eod_evaluation
+
+    return run_eod_evaluation(app.engine.m8, app.lake, app.bus, engine=app.engine, as_of_date=as_of_date)
+
+
 @router.post("/api/quant/state-machine/set-state")
 async def state_set(request: Request):
     app = _app(request)
@@ -2831,12 +3050,37 @@ async def state_set(request: Request):
         rt = app.engine.instances.get(iid)
     if not rt:
         raise HTTPException(status_code=404, detail="instance not found")
-    mult = {"ACTIVE": 1.0, "THROTTLED": 0.5, "QUARANTINED": 0.0, "RETIRED": 0.0}[new_state]
-    rt.state.status = new_state
-    rt.state.budget_multiplier = mult
-    app.lake.upsert_state(iid, new_state, rt.state.base_budget_usd, rt.state.current_budget_usd, rt.state.consecutive_losses, mult)
+    if rt.state.status == "RETIRED" and new_state != "RETIRED":
+        raise HTTPException(status_code=409, detail="RETIRED is a terminal M8 state — deploy a recalibrated instance instead")
+    now_ms = int(time.time() * 1000)
+    if new_state == "ACTIVE" and rt.state.status == "QUARANTINED":
+        app.engine.m8.repromote_from_quarantine(iid)
+    else:
+        mult = {"ACTIVE": 1.0, "THROTTLED": 0.5, "QUARANTINED": 0.0, "RETIRED": 0.0}[new_state]
+        rt.state.status = new_state
+        rt.state.budget_multiplier = mult
+        if new_state == "QUARANTINED" and not rt.state.quarantined_at:
+            rt.state.quarantined_at = now_ms
+        if new_state == "RETIRED":
+            rt.state.retired_at = rt.state.retired_at or now_ms
+            app.engine.stop_instance(iid, "M8_RETIRED")
+    app.lake.upsert_state(
+        iid,
+        rt.state.status,
+        rt.state.base_budget_usd,
+        rt.state.current_budget_usd,
+        rt.state.consecutive_losses,
+        rt.state.budget_multiplier,
+        consecutive_low_pf_days=rt.state.consecutive_low_pf_days,
+        shadow_trades_count=rt.state.shadow_trades_count,
+        shadow_wins=rt.state.shadow_wins,
+        last_eod_date=rt.state.last_eod_date,
+        quarantined_at=rt.state.quarantined_at,
+        last_recalibrated_at=rt.state.last_recalibrated_at,
+        retired_at=rt.state.retired_at,
+    )
     app.bus.emit("warn", "StateOverride", f"{iid} -> {new_state} (manual, passkey-gated)", iid)
-    return {"success": True, "instanceId": iid, "state": new_state}
+    return {"success": True, "instanceId": iid, "state": rt.state.status}
 
 
 @router.post("/api/quant/reconciliation/run")
@@ -2848,6 +3092,9 @@ def reconciliation(request: Request):
         st = app.lake.fetch_state(r["id"])
         if not st:
             continue
+        budget_row = app.lake.get_strategy_budget(r["id"])
+        if budget_row and abs(float(budget_row["current_budget_usd"]) - float(st["current_budget_usd"])) > 1e-4:
+            mismatches.append({"instanceId": r["id"], "reason": "strategy_budgets out of sync with state_machine"})
         trades = app.lake.trades_for(instance_id=r["id"], limit=100_000)
         net = sum(t["net_pnl"] for t in trades)
         expected = r.get("initial_balance") or st["base_budget_usd"]
@@ -2860,24 +3107,63 @@ def reconciliation(request: Request):
         "checked": len(rows),
         "mismatches": mismatches,
         "vaultTotal": app.lake.vault_total(),
+        "budgetsCount": len(app.lake.list_strategy_budgets()),
         "conclusion": "OK — budgets reconcile with trade ledger" if not mismatches else "MISMATCH DETECTED — inspect state machine",
     }
 
 
+@router.get("/api/quant/postmortem/analyze")
 @router.post("/api/quant/postmortem/analyze")
-def postmortem(request: Request):
+async def postmortem(request: Request, instanceId: Optional[str] = None):
     app = _app(request)
-    trades = app.lake.trades_for(limit=100_000)
+    iid = instanceId
+    if request.method == "POST" and request.headers.get("content-type", "").startswith("application/json"):
+        try:
+            body = await request.json()
+            if isinstance(body, dict) and body.get("instanceId") and not iid:
+                iid = body["instanceId"]
+        except Exception:
+            pass
+    trades = app.lake.trades_for(instance_id=iid, limit=100_000)
     if not trades:
-        raise HTTPException(status_code=404, detail="no trades in ledger yet")
+        return {
+            "success": True,
+            "instanceId": iid,
+            "totalTrades": 0,
+            "zoneDistribution": {},
+            "averageR": 0.0,
+            "averageMFE": 0.0,
+            "averageMAE": 0.0,
+            "winRate": 0.0,
+            "worstTrades": [],
+            "trades": [],
+            "method": "M8 trade autopsy aggregation (real ledger data)",
+        }
     zones: Dict[str, int] = {}
     r_mult = [t["r_multiple"] for t in trades if t["r_multiple"] is not None]
     wins = [t for t in trades if t["net_pnl"] > 0]
-    losses = [t for t in trades if t["net_pnl"] <= 0]
     for t in trades:
         zones[t["zone"] or "UNKNOWN"] = zones.get(t["zone"] or "UNKNOWN", 0) + 1
+    scatter_rows = [
+        {
+            "id": t["id"],
+            "instanceId": t["instance_id"],
+            "strategyId": t["strategy_id"],
+            "pair": t["pair"],
+            "side": t["side"],
+            "exitReason": t["exit_reason"],
+            "mfePct": round(float(t.get("mfe_pct") or 0.0), 4),
+            "maePct": round(float(t.get("mae_pct") or 0.0), 4),
+            "rMultiple": round(float(t["r_multiple"]), 4) if t.get("r_multiple") is not None else None,
+            "netPnl": round(float(t.get("net_pnl") or 0.0), 4),
+            "zone": t.get("zone") or "UNKNOWN",
+            "exitTime": t.get("exit_time"),
+        }
+        for t in trades[-500:]
+    ]
     return {
         "success": True,
+        "instanceId": iid,
         "totalTrades": len(trades),
         "zoneDistribution": zones,
         "averageR": round(sum(r_mult) / len(r_mult), 3) if r_mult else 0.0,
@@ -2885,6 +3171,7 @@ def postmortem(request: Request):
         "averageMAE": round(sum(t["mae_pct"] for t in trades) / len(trades), 3),
         "winRate": round(100.0 * len(wins) / len(trades), 1),
         "worstTrades": sorted(trades, key=lambda t: t["net_pnl"])[:5],
+        "trades": scatter_rows,
         "method": "M8 trade autopsy aggregation (real ledger data)",
     }
 
@@ -2979,5 +3266,5 @@ def validation_bootstrap(request: Request):
         "candleAgeSeconds": round(age, 1) if age else None,
         "candleFreshness": freshness,
     }
-    ok = lake["candles"] > 0 and app.ws.connected is not None
+    ok = lake["totalCandles"] > 0 and app.ws.connected is not None
     return {"success": True, "healthy": ok, "report": health}

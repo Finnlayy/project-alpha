@@ -8,10 +8,14 @@ Knoten:     Jaune (Carrera-Engine)
 from __future__ import annotations
 import asyncio
 import logging
+import time
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, Optional, Set
 
 logger = logging.getLogger("app.execution.m8_state_engine")
+
+# Blueprint v1.2.0: 4 weeks in Shadow/Quarantined without GA recalibration -> RETIRED (terminal)
+RETIRED_SHADOW_WINDOW_MS = 28 * 24 * 60 * 60 * 1000
 
 LUA_IDEMPOTENT_POST_TRADE_SCRIPT = """
 local key = KEYS[1]
@@ -84,6 +88,10 @@ class StrategyState:
     shadow_trades_count: int = 0
     shadow_wins: int = 0
     budget_multiplier: float = 1.0
+    last_eod_date: Optional[str] = None
+    quarantined_at: Optional[int] = None
+    last_recalibrated_at: Optional[int] = None
+    retired_at: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -119,6 +127,9 @@ class M8StateEngine:
         if not state:
             raise ValueError(f"Instanz '{instance_id}' nicht registriert.")
 
+        if state.status == "RETIRED":
+            return state.to_dict()
+
         if state.status == "QUARANTINED":
             state.shadow_trades_count += 1
             if pnl_usd > 0:
@@ -138,6 +149,7 @@ class M8StateEngine:
             state.status = "QUARANTINED"
             state.budget_multiplier = 0.0
             state.current_budget_usd = 0.0
+            state.quarantined_at = state.quarantined_at or int(time.time() * 1000)
         elif state.current_budget_usd <= (state.base_budget_usd * 0.5):
             state.status = "THROTTLED"
             state.budget_multiplier = 0.5
@@ -151,27 +163,85 @@ class M8StateEngine:
         self,
         instance_id: str,
         daily_pf: Optional[float],
-        daily_trades_count: int
+        daily_trades_count: int,
+        eod_date: Optional[str] = None,
+        now_ms: Optional[int] = None,
     ) -> StrategyState:
         """
         Aktualisiert den End-of-Day Profit Factor Zähler.
         Tage ohne Trades oder mit daily_pf=None erhöhen den Zähler nicht.
-        Fällt der Profit Factor an 3 aufeinanderfolgenden Tagen unter 1.0,
-        wird die Instanz gedrosselt (THROTTLED, 50% Budget).
+        - 3 aufeinanderfolgende Tage PF < 1.0 -> THROTTLED (50% Budget)
+        - 7 aufeinanderfolgende Tage PF < 1.0 -> QUARANTINED (0% Budget)
         """
         state = self.states.get(instance_id)
         if not state:
             raise ValueError(f"Instanz '{instance_id}' nicht registriert.")
+
+        if state.status == "RETIRED":
+            return state
+
+        if eod_date:
+            state.last_eod_date = eod_date
 
         if daily_trades_count == 0 or daily_pf is None:
             return state
 
         if daily_pf < 1.0:
             state.consecutive_low_pf_days += 1
-            if state.consecutive_low_pf_days >= 3:
+            if state.consecutive_low_pf_days >= 7:
+                state.status = "QUARANTINED"
+                state.budget_multiplier = 0.0
+                state.quarantined_at = state.quarantined_at or (now_ms if now_ms is not None else int(time.time() * 1000))
+            elif state.consecutive_low_pf_days >= 3 and state.status == "ACTIVE":
                 state.status = "THROTTLED"
                 state.budget_multiplier = 0.5
         else:
             state.consecutive_low_pf_days = 0
 
+        return state
+
+    def evaluate_retirement(
+        self,
+        instance_id: str,
+        now_ms: Optional[int] = None,
+        shadow_window_ms: int = RETIRED_SHADOW_WINDOW_MS,
+    ) -> StrategyState:
+        """Transition QUARANTINED -> RETIRED after 4 weeks without GA recalibration (Blueprint v1.2.0)."""
+        state = self.states.get(instance_id)
+        if not state:
+            raise ValueError(f"Instanz '{instance_id}' nicht registriert.")
+        if state.status != "QUARANTINED":
+            return state
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        ref_ts = max(state.quarantined_at or 0, state.last_recalibrated_at or 0)
+        if ref_ts > 0 and (now - ref_ts) >= shadow_window_ms:
+            state.status = "RETIRED"
+            state.budget_multiplier = 0.0
+            state.retired_at = now
+        return state
+
+    def record_ga_recalibration(self, instance_id: str, now_ms: Optional[int] = None) -> StrategyState:
+        """Reset the 4-week retirement clock when a GA recalibration occurs."""
+        state = self.states.get(instance_id)
+        if not state:
+            raise ValueError(f"Instanz '{instance_id}' nicht registriert.")
+        if state.status == "RETIRED":
+            raise ValueError(f"Instanz '{instance_id}' ist RETIRED (terminal).")
+        state.last_recalibrated_at = now_ms if now_ms is not None else int(time.time() * 1000)
+        return state
+
+    def repromote_from_quarantine(self, instance_id: str) -> StrategyState:
+        """Explicit re-promotion from QUARANTINED -> ACTIVE (refuses RETIRED)."""
+        state = self.states.get(instance_id)
+        if not state:
+            raise ValueError(f"Instanz '{instance_id}' nicht registriert.")
+        if state.status == "RETIRED":
+            raise ValueError(f"Instanz '{instance_id}' ist RETIRED (terminal) und kann nicht re-promoted werden.")
+        state.status = "ACTIVE"
+        state.budget_multiplier = 1.0
+        state.consecutive_losses = 0
+        state.consecutive_low_pf_days = 0
+        state.quarantined_at = None
+        if state.current_budget_usd <= 0.0:
+            state.current_budget_usd = state.base_budget_usd
         return state

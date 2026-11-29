@@ -84,6 +84,7 @@ class InstanceRuntime:
         self.last_ticket_at: Optional[float] = None
         self.blocked_orders: int = 0
         self.loop_started = False
+        self._first_tick_logged = False
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -111,6 +112,10 @@ class TradingEngine:
         """Restore instances + M8 states from the lake."""
         for row in self.lake.list_instances(include_stopped=False):
             self._restore_instance(row)
+        if self.m8.states:
+            from app.execution.eod import run_eod_evaluation
+
+            run_eod_evaluation(self.m8, self.lake, self.bus, engine=self)
         self.bus.emit("info", "TradingEngine", f"restored {len(self.instances)} instances from lake")
 
     def _restore_instance(self, row: Dict[str, Any]) -> InstanceRuntime:
@@ -120,12 +125,33 @@ class TradingEngine:
             rt.state.status = st["status"]
             rt.state.current_budget_usd = st["current_budget_usd"]
             rt.state.base_budget_usd = st["base_budget_usd"]
-            rt.state.consecutive_losses = st["consecutive_losses"] or 0
+            rt.state.consecutive_losses = st.get("consecutive_losses") or 0
             rt.state.budget_multiplier = st["budget_multiplier"]
+            rt.state.consecutive_low_pf_days = st.get("consecutive_low_pf_days") or 0
+            rt.state.shadow_trades_count = st.get("shadow_trades_count") or 0
+            rt.state.shadow_wins = st.get("shadow_wins") or 0
+            rt.state.last_eod_date = st.get("last_eod_date")
+            rt.state.quarantined_at = st.get("quarantined_at")
+            rt.state.last_recalibrated_at = st.get("last_recalibrated_at")
+            rt.state.retired_at = st.get("retired_at")
+            if not self.lake.get_strategy_budget(row["id"]):
+                self.lake.sync_strategy_budget(
+                    row["id"],
+                    status=rt.state.status,
+                    base_budget=rt.state.base_budget_usd,
+                    current_budget=rt.state.current_budget_usd,
+                    multiplier=rt.state.budget_multiplier,
+                    consecutive_losses=rt.state.consecutive_losses,
+                    consecutive_low_pf_days=rt.state.consecutive_low_pf_days,
+                    last_eod_date=rt.state.last_eod_date,
+                    quarantined_at=rt.state.quarantined_at,
+                    last_recalibrated_at=rt.state.last_recalibrated_at,
+                    retired_at=rt.state.retired_at,
+                )
         self.m8.states[row["id"]] = rt.state
         with self._lock:
             self.instances[row["id"]] = rt
-        if row["status"] == "active":
+        if row["status"] == "active" and rt.state.status != "RETIRED":
             self._start_loop(rt)
         return rt
 
@@ -194,10 +220,16 @@ class TradingEngine:
             if rt:
                 rt.state.status = "QUARANTINED" if rt.state.status == "QUARANTINED" else rt.state.status
             return self.lake.get_instance(instance_id)
-        # paused/stopped -> resume (as active)
+        # paused/stopped -> resume (as active, unless M8 RETIRED terminal)
+        if rt and rt.state.status == "RETIRED":
+            self.bus.emit("warn", "M8Retired", f"refusing to reactivate RETIRED instance {instance_id}", instance_id)
+            return row
         self.lake.set_instance_status(instance_id, "active")
         with self._lock:
             rt = self.instances.get(instance_id) or self._restore_instance(self.lake.get_instance(instance_id))
+        if rt.state.status == "RETIRED":
+            self.lake.set_instance_status(instance_id, "stopped", "M8_RETIRED")
+            return self.lake.get_instance(instance_id)
         self._start_loop(rt)
         return self.lake.get_instance(instance_id)
 
@@ -272,6 +304,14 @@ class TradingEngine:
         while not rt._stop.is_set():
             try:
                 self._tick(rt)
+                if not rt._first_tick_logged and not rt.waiting:
+                    rt._first_tick_logged = True
+                    self.bus.emit(
+                        "info",
+                        "Scheduler",
+                        f"first tick completed for {spec['id']} ({spec['symbol']}, mark={rt.last_mark}, signal={rt.last_signal.get('target', 0)})",
+                        spec["id"],
+                    )
             except Exception as e:  # noqa: BLE001
                 rt.last_error = str(e)
                 self.bus.emit("error", "Scheduler", f"{spec['id']}: {str(e)[:300]}", spec["id"])
@@ -408,9 +448,9 @@ class TradingEngine:
         iid = spec["id"]
 
         # --- M8 gate ---
-        if rt.state.status == "QUARANTINED":
-            rt.last_error = "M8 QUARANTINED — no new entries"
-            self.bus.emit("warn", "M8Gate", f"entry blocked (quarantined) for {iid}", iid)
+        if rt.state.status in ("QUARANTINED", "RETIRED"):
+            rt.last_error = f"M8 {rt.state.status} — no new entries"
+            self.bus.emit("warn", "M8Gate", f"entry blocked ({rt.state.status.lower()}) for {iid}", iid)
             return
         multiplier = rt.state.budget_multiplier
         side = "long" if target > 0 else "short"
@@ -641,20 +681,41 @@ class TradingEngine:
         rt.churn.record_trade_close(iid, time.time() - pos["entry_epoch"], net)
 
         # M8 state update (budget recovery / throttle / quarantine)
-        new_state = self._run_async(self.m8.update_post_trade_state(iid, net, trade["id"]))
         st = self.m8.states[iid]
+        prev_status = st.status
+        prev_budget = st.current_budget_usd
+        new_state = self._run_async(self.m8.update_post_trade_state(iid, net, trade["id"]))
         if new_state:
             st.status = new_state.get("status", st.status)
             st.current_budget_usd = float(new_state.get("current_budget_usd", st.current_budget_usd))
             st.budget_multiplier = float(new_state.get("budget_multiplier", st.budget_multiplier))
             st.consecutive_losses = int(new_state.get("consecutive_losses", st.consecutive_losses))
-        self.lake.upsert_state(iid, st.status, st.base_budget_usd, st.current_budget_usd, st.consecutive_losses, st.budget_multiplier)
+            st.shadow_trades_count = int(new_state.get("shadow_trades_count", st.shadow_trades_count))
+            st.shadow_wins = int(new_state.get("shadow_wins", st.shadow_wins))
+            st.quarantined_at = new_state.get("quarantined_at", st.quarantined_at)
+        self.lake.upsert_state(
+            iid,
+            st.status,
+            st.base_budget_usd,
+            st.current_budget_usd,
+            st.consecutive_losses,
+            st.budget_multiplier,
+            consecutive_low_pf_days=st.consecutive_low_pf_days,
+            shadow_trades_count=st.shadow_trades_count,
+            shadow_wins=st.shadow_wins,
+            last_eod_date=st.last_eod_date,
+            quarantined_at=st.quarantined_at,
+            last_recalibrated_at=st.last_recalibrated_at,
+            retired_at=st.retired_at,
+        )
 
-        # vault profit sweep (blueprint v1.2.0): profit above base -> vault ledger
+        # vault profit sweep (blueprint v1.2.0): profit above what was retained to refill base -> vault ledger
         sweep = 0.0
-        if st.current_budget_usd > st.base_budget_usd:
-            sweep = st.current_budget_usd - st.base_budget_usd
-            self.lake.sweep_vault(f"sweep-{trade['id']}", iid, sweep, st.current_budget_usd)
+        if net > 0.0 and prev_status not in ("QUARANTINED", "RETIRED"):
+            retained = max(0.0, st.current_budget_usd - prev_budget)
+            sweep = max(0.0, round(net - retained, 6))
+            if sweep > 0.0:
+                self.lake.sweep_vault(f"sweep-{trade['id']}", iid, sweep, st.current_budget_usd)
 
         rt.position = None
         self.bus.emit(

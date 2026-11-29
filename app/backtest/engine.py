@@ -80,6 +80,7 @@ def run_backtest(
     candles: List[Dict[str, Any]],  # rows: {time, open, high, low, close, volume}
     config: BacktestConfig,
     pair: str = "",
+    n_trials: int = 1,
 ) -> BacktestResult:
     """Execute a strategy over real candles. Deterministic given the inputs."""
     if len(candles) < 60:
@@ -366,7 +367,7 @@ def run_backtest(
         equity_curve,
         initial_balance=config.initial_balance_usd,
         bar_minutes=config.bar_minutes,
-        n_trials=1,
+        n_trials=n_trials,
     )
     return BacktestResult(
         ok=True,

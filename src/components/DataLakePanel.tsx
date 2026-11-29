@@ -120,10 +120,14 @@ export const DataLakePanel: React.FC<DataLakePanelProps> = ({
       const res = await fetch(`/api/lake/query?symbol=${encodeURIComponent(selectedSymbol)}&limit=${queryLimit}`);
       const data = await res.json();
       if (res.ok) {
-        setQueryResult(data);
+        const rows = data.records ?? data.rows ?? [];
+        setQueryResult({ ...data, records: rows, rows });
+      } else {
+        setQueryResult({ symbol: selectedSymbol, records: [], rows: [], empty: true, error: data.detail || "Query failed" });
       }
     } catch (err) {
       console.error("Failed to query lake:", err);
+      setQueryResult({ symbol: selectedSymbol, records: [], rows: [], empty: true });
     } finally {
       setQueryLoading(false);
     }
@@ -654,7 +658,11 @@ export const DataLakePanel: React.FC<DataLakePanelProps> = ({
                 ) : (
                   <tr>
                     <td colSpan={9} className="p-4 text-center text-zinc-500">
-                      {queryLoading ? "Executing DuckDB SIMD scan..." : "No records loaded yet. Click 'Execute Query'."}
+                      {queryLoading
+                        ? "Executing DuckDB SIMD scan..."
+                        : queryResult?.empty
+                        ? `No cached candles for ${selectedSymbol} in DuckDB yet. Seed or fetch live candles first.`
+                        : "No records loaded yet. Click 'Execute Query'."}
                     </td>
                   </tr>
                 )}

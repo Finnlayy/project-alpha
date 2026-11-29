@@ -150,4 +150,34 @@ export function registerBacktestTools(server: McpServer, client: AlphaClient) {
       }
     }
   );
+
+  // ---------- counterfactual replay ----------
+  server.registerTool(
+    "alpha_genetic_counterfactual_replay",
+    {
+      description:
+        "Compare a candidate genome against a baseline genome over the same historical candle window and DuckDB ledger.",
+      inputSchema: {
+        candidateGenes: z.record(z.string(), z.any()).describe("Candidate genome parameters"),
+        baselineGenes: z.record(z.string(), z.any()).optional().describe("Optional baseline genome parameters"),
+        pair: z.string().default("BTC/USD").describe("Trading pair"),
+        interval: z.number().int().default(15).describe("Candle interval in minutes"),
+        candleCount: z.number().int().default(500).describe("Number of historical candles"),
+      },
+    },
+    async ({ candidateGenes, baselineGenes, pair, interval, candleCount }) => {
+      try {
+        const data = await client.post("/api/genetic/counterfactual-replay", {
+          candidateGenes,
+          baselineGenes,
+          assetPair: pair,
+          interval,
+          candleCount,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+      } catch (e: any) {
+        return { content: [{ type: "text", text: `Error: ${e.message}` }], isError: true };
+      }
+    }
+  );
 }

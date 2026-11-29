@@ -60,7 +60,41 @@ CREATE TABLE IF NOT EXISTS vault_ledger (
 CREATE TABLE IF NOT EXISTS state_machine (
     instance_id VARCHAR PRIMARY KEY,
     status VARCHAR, base_budget_usd DOUBLE, current_budget_usd DOUBLE,
-    consecutive_losses INTEGER, budget_multiplier DOUBLE, updated_at BIGINT
+    consecutive_losses INTEGER, budget_multiplier DOUBLE, updated_at BIGINT,
+    consecutive_low_pf_days INTEGER DEFAULT 0,
+    shadow_trades_count INTEGER DEFAULT 0,
+    shadow_wins INTEGER DEFAULT 0,
+    last_eod_date VARCHAR,
+    quarantined_at BIGINT,
+    last_recalibrated_at BIGINT,
+    retired_at BIGINT
+);
+CREATE TABLE IF NOT EXISTS strategy_budgets (
+    strategy_id VARCHAR PRIMARY KEY,
+    status VARCHAR,
+    base_budget_usd DOUBLE,
+    current_budget_usd DOUBLE,
+    budget_multiplier DOUBLE,
+    consecutive_losses INTEGER,
+    consecutive_low_pf_days INTEGER,
+    total_swept_usd DOUBLE,
+    last_eod_date VARCHAR,
+    quarantined_at BIGINT,
+    last_recalibrated_at BIGINT,
+    retired_at BIGINT,
+    updated_at BIGINT
+);
+CREATE TABLE IF NOT EXISTS leaderboard_snapshots (
+    id VARCHAR PRIMARY KEY,
+    ts BIGINT,
+    instance_id VARCHAR,
+    rank INTEGER,
+    score DOUBLE,
+    realized_r DOUBLE,
+    net_pnl DOUBLE,
+    trades INTEGER,
+    ranked_name VARCHAR,
+    reason VARCHAR
 );
 CREATE TABLE IF NOT EXISTS events (
     id BIGINT, ts BIGINT, level VARCHAR, module VARCHAR, message VARCHAR, strategy_id VARCHAR
@@ -115,6 +149,18 @@ class DataLake:
             if col not in inst_cols:
                 # the leaderboard name is minted once and never re-rolled
                 self._conn.execute(f"ALTER TABLE instances ADD COLUMN {col} {ddl}")
+        sm_cols = columns("state_machine")
+        for col, ddl in (
+            ("consecutive_low_pf_days", "INTEGER DEFAULT 0"),
+            ("shadow_trades_count", "INTEGER DEFAULT 0"),
+            ("shadow_wins", "INTEGER DEFAULT 0"),
+            ("last_eod_date", "VARCHAR"),
+            ("quarantined_at", "BIGINT"),
+            ("last_recalibrated_at", "BIGINT"),
+            ("retired_at", "BIGINT"),
+        ):
+            if col not in sm_cols:
+                self._conn.execute(f"ALTER TABLE state_machine ADD COLUMN {col} {ddl}")
 
     def __init__(self, path: str):
         self.path = path
@@ -277,8 +323,9 @@ class DataLake:
         if not self.get_instance(instance_id):
             return False
         with self._lock:
-            for table in ("trades", "order_tickets", "state_machine", "agent_instances"):
+            for table in ("trades", "order_tickets", "state_machine", "agent_instances", "leaderboard_snapshots"):
                 self._conn.execute(f"DELETE FROM {table} WHERE instance_id = ?", [instance_id])
+            self._conn.execute("DELETE FROM strategy_budgets WHERE strategy_id = ?", [instance_id])
             self._conn.execute("DELETE FROM instances WHERE id = ?", [instance_id])
         return True
 
@@ -364,27 +411,178 @@ class DataLake:
                 "INSERT OR REPLACE INTO vault_ledger VALUES (?, CURRENT_TIMESTAMP, ?, ?, ?, ?)",
                 [entry_id, strategy_id, vtype, amount_usd, balance_snapshot],
             )
+            # keep strategy_budgets.total_swept_usd synchronized with vault_ledger
+            if self.get_strategy_budget(strategy_id):
+                total_swept = self.vault_total_for(strategy_id)
+                self._conn.execute(
+                    "UPDATE strategy_budgets SET total_swept_usd=?, updated_at=? WHERE strategy_id=?",
+                    [total_swept, int(time.time() * 1000), strategy_id],
+                )
 
     def vault_total(self) -> float:
         with self._lock:
             row = self._conn.execute("SELECT COALESCE(SUM(amount_usd),0) FROM vault_ledger WHERE type='PROFIT_SWEEP'").fetchone()
         return float(row[0])
 
+    def vault_total_for(self, strategy_id: str) -> float:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(amount_usd),0) FROM vault_ledger WHERE type='PROFIT_SWEEP' AND strategy_id=?",
+                [strategy_id],
+            ).fetchone()
+        return float(row[0])
+
+    def vault_entries(self, strategy_id: Optional[str] = None, limit: int = 200) -> List[Dict[str, Any]]:
+        q = "SELECT entry_id, CAST(timestamp AS VARCHAR), strategy_id, type, amount_usd, balance_snapshot FROM vault_ledger"
+        args: list = []
+        if strategy_id:
+            q += " WHERE strategy_id=?"
+            args.append(strategy_id)
+        q += " ORDER BY timestamp DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(q, args).fetchall()
+        cols = ("entry_id", "timestamp", "strategy_id", "type", "amount_usd", "balance_snapshot")
+        return [dict(zip(cols, r)) for r in rows]
+
     # ------------------------------------------------------------------- state
-    def upsert_state(self, instance_id: str, status: str, base_budget: float, current_budget: float, consecutive_losses: int, multiplier: float) -> None:
+    def upsert_state(
+        self,
+        instance_id: str,
+        status: str,
+        base_budget: float,
+        current_budget: float,
+        consecutive_losses: int,
+        multiplier: float,
+        *,
+        consecutive_low_pf_days: int = 0,
+        shadow_trades_count: int = 0,
+        shadow_wins: int = 0,
+        last_eod_date: Optional[str] = None,
+        quarantined_at: Optional[int] = None,
+        last_recalibrated_at: Optional[int] = None,
+        retired_at: Optional[int] = None,
+    ) -> None:
+        now = int(time.time() * 1000)
         with self._lock:
             self._conn.execute(
-                "INSERT OR REPLACE INTO state_machine VALUES (?,?,?,?,?,?,?)",
-                [instance_id, status, base_budget, current_budget, consecutive_losses, multiplier, int(time.time() * 1000)],
+                """INSERT OR REPLACE INTO state_machine
+                   (instance_id, status, base_budget_usd, current_budget_usd,
+                    consecutive_losses, budget_multiplier, updated_at,
+                    consecutive_low_pf_days, shadow_trades_count, shadow_wins,
+                    last_eod_date, quarantined_at, last_recalibrated_at, retired_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                [
+                    instance_id, status, base_budget, current_budget,
+                    consecutive_losses, multiplier, now,
+                    int(consecutive_low_pf_days), int(shadow_trades_count), int(shadow_wins),
+                    last_eod_date, quarantined_at, last_recalibrated_at, retired_at,
+                ],
+            )
+            self.sync_strategy_budget(
+                instance_id,
+                status=status,
+                base_budget=base_budget,
+                current_budget=current_budget,
+                multiplier=multiplier,
+                consecutive_losses=consecutive_losses,
+                consecutive_low_pf_days=consecutive_low_pf_days,
+                last_eod_date=last_eod_date,
+                quarantined_at=quarantined_at,
+                last_recalibrated_at=last_recalibrated_at,
+                retired_at=retired_at,
+                updated_at=now,
             )
 
     def fetch_state(self, instance_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
+            cols = [r[0] for r in self._conn.execute("DESCRIBE state_machine").fetchall()]
             row = self._conn.execute("SELECT * FROM state_machine WHERE instance_id=?", [instance_id]).fetchone()
         if not row:
             return None
-        cols = ("instance_id", "status", "base_budget_usd", "current_budget_usd", "consecutive_losses", "budget_multiplier", "updated_at")
         return dict(zip(cols, row))
+
+    # -------------------------------------------------------- strategy_budgets
+    def sync_strategy_budget(
+        self,
+        strategy_id: str,
+        *,
+        status: str,
+        base_budget: float,
+        current_budget: float,
+        multiplier: float,
+        consecutive_losses: int = 0,
+        consecutive_low_pf_days: int = 0,
+        last_eod_date: Optional[str] = None,
+        quarantined_at: Optional[int] = None,
+        last_recalibrated_at: Optional[int] = None,
+        retired_at: Optional[int] = None,
+        updated_at: Optional[int] = None,
+    ) -> None:
+        now = updated_at or int(time.time() * 1000)
+        with self._lock:
+            total_swept = self.vault_total_for(strategy_id)
+            self._conn.execute(
+                """INSERT OR REPLACE INTO strategy_budgets
+                   (strategy_id, status, base_budget_usd, current_budget_usd,
+                    budget_multiplier, consecutive_losses, consecutive_low_pf_days,
+                    total_swept_usd, last_eod_date, quarantined_at,
+                    last_recalibrated_at, retired_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                [
+                    strategy_id, status, float(base_budget), float(current_budget),
+                    float(multiplier), int(consecutive_losses), int(consecutive_low_pf_days),
+                    float(total_swept), last_eod_date, quarantined_at,
+                    last_recalibrated_at, retired_at, now,
+                ],
+            )
+
+    def get_strategy_budget(self, strategy_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            cols = [r[0] for r in self._conn.execute("DESCRIBE strategy_budgets").fetchall()]
+            row = self._conn.execute("SELECT * FROM strategy_budgets WHERE strategy_id=?", [strategy_id]).fetchone()
+        return dict(zip(cols, row)) if row else None
+
+    def list_strategy_budgets(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            cols = [r[0] for r in self._conn.execute("DESCRIBE strategy_budgets").fetchall()]
+            rows = self._conn.execute("SELECT * FROM strategy_budgets ORDER BY updated_at DESC").fetchall()
+        return [dict(zip(cols, r)) for r in rows]
+
+    # -------------------------------------------------- leaderboard_snapshots
+    def record_leaderboard_snapshot(
+        self,
+        instance_id: str,
+        rank: int,
+        score: Optional[float],
+        realized_r: Optional[float],
+        net_pnl: float,
+        trades: int,
+        ranked_name: Optional[str] = None,
+        reason: str = "RANK_UPDATE",
+    ) -> None:
+        now = int(time.time() * 1000)
+        snap_id = f"snap-{instance_id}-{now}-{rank}"
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO leaderboard_snapshots
+                   (id, ts, instance_id, rank, score, realized_r, net_pnl, trades, ranked_name, reason)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                [snap_id, now, instance_id, int(rank), score, realized_r, float(net_pnl), int(trades), ranked_name, reason],
+            )
+
+    def leaderboard_history(self, instance_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        q = "SELECT id, ts, instance_id, rank, score, realized_r, net_pnl, trades, ranked_name, reason FROM leaderboard_snapshots"
+        args: list = []
+        if instance_id:
+            q += " WHERE instance_id=?"
+            args.append(instance_id)
+        q += " ORDER BY ts DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(q, args).fetchall()
+        cols = ("id", "ts", "instance_id", "rank", "score", "realized_r", "net_pnl", "trades", "ranked_name", "reason")
+        return [dict(zip(cols, r)) for r in rows]
 
     # ------------------------------------------------------------------ events
     def _next_event_id(self) -> int:
@@ -400,11 +598,30 @@ class DataLake:
             )
             self._event_seq += 1
 
-    def recent_events(self, limit: int = 200) -> List[Dict[str, Any]]:
+    def recent_events(
+        self,
+        limit: int = 200,
+        level: Optional[str] = None,
+        module: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        q = "SELECT id, ts, level, module, message, strategy_id FROM events"
+        where, args = [], []
+        if level:
+            where.append("level=?")
+            args.append(level)
+        if module:
+            where.append("module=?")
+            args.append(module)
+        if strategy_id:
+            where.append("strategy_id=?")
+            args.append(strategy_id)
+        if where:
+            q += " WHERE " + " AND ".join(where)
+        q += " ORDER BY id DESC LIMIT ?"
+        args.append(int(limit))
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, ts, level, module, message, strategy_id FROM events ORDER BY id DESC LIMIT ?", [limit]
-            ).fetchall()
+            rows = self._conn.execute(q, args).fetchall()
         return [{"id": r[0], "ts": r[1], "level": r[2], "module": r[3], "message": r[4], "strategy_id": r[5]} for r in reversed(rows)]
 
     # ----------------------------------------------------------------- accounts

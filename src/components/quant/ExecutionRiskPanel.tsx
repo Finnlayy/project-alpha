@@ -5,6 +5,8 @@ import {
   CheckCircle2, XCircle, AlertTriangle, ArrowRight, BarChart3, Calculator
 } from "lucide-react";
 import { safeFetchJson } from "../../lib/api";
+import { StrategyCard, StrategyBudgetItem } from "./StrategyCard";
+import { MfeMaeScatter, AutopsyScatterTrade } from "./MfeMaeScatter";
 
 export function ExecutionRiskPanel() {
   // M8 Judge & Kelly state (Modul 09)
@@ -32,12 +34,54 @@ export function ExecutionRiskPanel() {
   const [rlInference, setRlInference] = useState<any>(null);
   const [isLoadingRL, setIsLoadingRL] = useState<boolean>(false);
 
+  // M8 Strategy Budgets, Vault & Trade Autopsy Scatter (Blueprint v1.2.0)
+  const [m8Budgets, setM8Budgets] = useState<StrategyBudgetItem[]>([]);
+  const [vaultTotal, setVaultTotal] = useState<number>(0);
+  const [selectedBudgetId, setSelectedBudgetId] = useState<string | null>(null);
+  const [autopsyTrades, setAutopsyTrades] = useState<AutopsyScatterTrade[]>([]);
+  const [zoneDist, setZoneDist] = useState<Record<string, number>>({});
+  const [isRunningEod, setIsRunningEod] = useState<boolean>(false);
+
   useEffect(() => {
     runJudgeEvaluation();
     runImpactSimulation();
     runExecCheck();
     runRLInference();
+    loadM8AndAutopsy();
   }, []);
+
+  const loadM8AndAutopsy = async (instanceId?: string | null) => {
+    try {
+      const [eod, pm] = await Promise.all([
+        safeFetchJson<any>("/api/quant/m8/eod-status", {}, 4000),
+        safeFetchJson<any>(
+          instanceId ? `/api/quant/postmortem/analyze?instanceId=${encodeURIComponent(instanceId)}` : "/api/quant/postmortem/analyze",
+          {},
+          4000
+        ),
+      ]);
+      if (eod) {
+        setM8Budgets(eod.budgets || []);
+        setVaultTotal(Number(eod.vaultTotal || 0));
+      }
+      if (pm) {
+        setAutopsyTrades(pm.trades || []);
+        setZoneDist(pm.zoneDistribution || {});
+      }
+    } catch (err) {
+      console.error("Failed to load M8 budgets & autopsy:", err);
+    }
+  };
+
+  const handleRunEod = async () => {
+    setIsRunningEod(true);
+    try {
+      await safeFetchJson<any>("/api/quant/m8/eod-evaluate", { method: "POST" }, 5000);
+      await loadM8AndAutopsy(selectedBudgetId);
+    } finally {
+      setIsRunningEod(false);
+    }
+  };
 
   const runJudgeEvaluation = async () => {
     setIsLoadingJudge(true);
@@ -486,6 +530,69 @@ export function ExecutionRiskPanel() {
             </button>
           </div>
         </div>
+      </div>
+
+      {/* M8 Strategy Budgets, Vault Ledger & Trade Autopsy Scatter (Blueprint v1.2.0) */}
+      <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-5 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-200 uppercase tracking-wider">
+              M8 Isolated Budgets, Vault Ledger &amp; Trade Autopsy (v1.2.0)
+            </h3>
+            <p className="text-xs text-slate-400">
+              DuckDB-synced <code>strategy_budgets</code> &amp; <code>vault_ledger</code> (Total Vault Swept:{" "}
+              <strong className="text-emerald-400 font-mono">${vaultTotal.toFixed(2)}</strong>)
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {selectedBudgetId && (
+              <button
+                onClick={() => {
+                  setSelectedBudgetId(null);
+                  loadM8AndAutopsy(null);
+                }}
+                className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-mono"
+              >
+                All Strategies
+              </button>
+            )}
+            <button
+              onClick={handleRunEod}
+              disabled={isRunningEod}
+              className="px-3 py-1.5 bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-300 border border-cyan-500/30 rounded-lg text-xs font-mono font-semibold flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRunningEod ? "animate-spin" : ""}`} />
+              RUN EOD PF CHECK
+            </button>
+          </div>
+        </div>
+
+        {m8Budgets.length === 0 ? (
+          <div className="p-6 rounded-xl border border-dashed border-slate-800 text-center text-xs font-mono text-slate-400">
+            No M8 strategy budgets recorded in DuckDB yet. Start an instance to initialize its isolated budget.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {m8Budgets.map((b) => (
+              <StrategyCard
+                key={b.strategy_id}
+                budget={b}
+                zoneCounts={selectedBudgetId === b.strategy_id ? zoneDist : undefined}
+                selected={selectedBudgetId === b.strategy_id}
+                onSelect={(id) => {
+                  const next = selectedBudgetId === id ? null : id;
+                  setSelectedBudgetId(next);
+                  loadM8AndAutopsy(next);
+                }}
+              />
+            ))}
+          </div>
+        )}
+
+        <MfeMaeScatter
+          trades={autopsyTrades}
+          title={selectedBudgetId ? `MFE / MAE Scatter · ${selectedBudgetId}` : "MFE / MAE Scatter · All Closed Trades"}
+        />
       </div>
     </div>
   );
