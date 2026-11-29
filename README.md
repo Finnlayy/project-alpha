@@ -405,8 +405,15 @@ Known, deliberate differences between paper and live:
 * **Fill model** is deterministic: 2 bp slippage and an immediate fill. Live
   post-only orders can rest unfilled, so live execution adds timing risk that
   paper does not model.
-* **Live requires credentials**; without them `start_instance` refuses live mode
-  up front rather than half-trading.
+* **Live is fail-closed**: the backend boots into paper mode on every restart. Real orders require `ALPHA_LIVE_TRADING_ENABLED=true`, an explicit passkey-authenticated mode switch, authenticated Spot balance + Futures account checks, and both key pairs. REST order/cancel routes, resumed live instances, the engine serializer and MCP order tools all enforce the same guard. Key checks confirm authenticated account access; Kraken still remains the authority on order-specific permissions.
+
+## Prop-firm validation and isolated paper challenges
+
+The **Prop-Firm Autotest** tab runs a server-side, chronological 70/30 in-sample/out-of-sample backtest on real candle history. The Monte-Carlo stage bootstraps UTC-day blocks from OOS trades and applies user-supplied spread, slippage and commission costs, per-trade MAE, daily-loss and static/trailing drawdown limits. It records the Wilson lower bound, 95th-percentile drawdown, daily breach probability and (when multiple parameter sets are provided) server-recomputed DSR/PBO. A Robust badge is impossible without 30 runs, 100 OOS trades and all gates passing. Results, rules and tested parameters are stored in DuckDB.
+
+Only a server-persisted Robust setup can start a paper challenge. It launches a paper-mode strategy instance, while a server watchdog persists challenge equity/rules/open position and checks daily loss at UTC midnight, trailing/static drawdown, profit target and trading days. It is isolated from the exchange order path; challenges resume from DuckDB after process restart. Market-feed gaps remain visible as a data availability limitation rather than synthetic prices.
+
+To allow a later real-mode switch, an operator must set `ALPHA_LIVE_TRADING_ENABLED=true` in the backend environment and restart; the process nevertheless starts in paper and requires the explicit authenticated verification flow each time.
 
 ## Repository layout
 

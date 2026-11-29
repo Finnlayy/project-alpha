@@ -49,6 +49,21 @@ def _require_session(request: Request) -> Dict[str, Any]:
     return payload
 
 
+def _require_live_execution(request: Request, credential: str | None = None) -> AppState:
+    """Hard fail-closed gate in front of every route that can submit an order."""
+    app = _app(request)
+    _require_session(request)
+    if not app.settings.live_trading_enabled or app.settings.execution_mode != "live" or not app.settings.live_credentials_verified:
+        raise HTTPException(status_code=423, detail="live execution locked; deployment flag, LIVE mode and both authenticated key checks are required")
+    if not (app.settings.spot.configured and app.settings.futures.configured):
+        raise HTTPException(status_code=412, detail="both verified Spot and Futures key pairs are required")
+    if credential == "spot" and not app.settings.spot.configured:
+        raise HTTPException(status_code=412, detail="Kraken Spot credentials not configured")
+    if credential == "futures" and not app.settings.futures.configured:
+        raise HTTPException(status_code=412, detail="Kraken Futures credentials not configured")
+    return app
+
+
 def _fail_if_offline(source: str, data: Any, msg: str) -> Any:
     if not data:
         raise HTTPException(status_code=424, detail=f"{msg} — {source} unavailable. No synthetic data is substituted.")
@@ -68,6 +83,8 @@ def dashboard_init(request: Request):
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "isPaperTrading": app.settings.execution_mode == "paper",
         "executionMode": app.settings.execution_mode,
+        "liveTradingEnabled": app.settings.live_trading_enabled,
+        "liveCredentialsVerified": app.settings.live_credentials_verified,
         "hasCredentials": creds["hasCredentials"],
         "hasSpotCredentials": creds["hasSpotCredentials"],
         "hasFuturesCredentials": creds["hasFuturesCredentials"],
@@ -81,6 +98,178 @@ def dashboard_init(request: Request):
         "lake_rows": lake["total_rows"],
         "market_feed": "live" if app.ws.connected else "offline",
     }
+
+
+
+@router.get("/api/dashboard/snapshot")
+def dashboard_snapshot(request: Request):
+    """One client request for the dashboard's related live data sections."""
+    app = _app(request)
+    # Keep existing endpoint serializers as the single source of truth. The
+    # snapshot is a transport aggregation; it does not fabricate missing feeds.
+    creds = _credentials_status(app)
+    ws_state = app.ws.get_real_time_status()
+    status = {
+        "connected": app.ws.connected, "ohlcStreamConnected": app.ws.connected,
+        "wsConnected": app.ws.connected, "restLatencyMs": None, "restAvailable": None,
+        "hasCredentials": creds["hasCredentials"], "hasSpotCredentials": creds["hasSpotCredentials"],
+        "hasFuturesCredentials": creds["hasFuturesCredentials"], "bothConfigured": creds["bothConfigured"],
+        "credentialsStatus": creds, "paperTrading": app.settings.execution_mode == "paper",
+        "mode": app.settings.execution_mode, "liveTradingEnabled": app.settings.live_trading_enabled,
+        "liveCredentialsVerified": app.settings.live_credentials_verified,
+        "reconnectAttempts": ws_state["reconnectAttempts"], "cachedTickers": ws_state["cachedTickers"],
+    }
+    # Snapshot uses cached market feeds only: unlike standalone diagnostic
+    # routes it never performs exchange REST probes while serving a dashboard poll.
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "init": dashboard_init(request),
+        "status": status,
+        "market": app.ws.get_tickers(),
+        "activity": logs(request),
+        "queues": queue_matrices(request),
+        "challenge": app.lake.get_latest_prop_challenge(),
+    }
+
+@router.get("/api/propfirm/validations")
+def propfirm_validations(request: Request):
+    return {"validations": _app(request).lake.list_prop_validations()}
+
+
+@router.post("/api/propfirm/autotest")
+async def propfirm_autotest(request: Request):
+    """Run Monte-Carlo validation only on a fresh, real-candle OOS backtest."""
+    from app.propfirm.validator import run_autotest
+    import uuid
+
+    app = _app(request)
+    try:
+        body = await request.json()
+        strategy_type = str(body["strategyType"])
+        pair = str(body["pair"])
+        interval = int(body["interval"])
+        count = int(body.get("candleCount", 3000))
+        params = body["params"]
+        rules = body["rules"]
+        costs = body["costs"]
+        runs = int(body["runs"])
+        if not isinstance(params, dict) or not isinstance(rules, dict) or not isinstance(costs, dict):
+            raise ValueError("params, rules and costs must be JSON objects")
+        if not 60 <= count <= 10000 or not 1 <= interval <= 1440:
+            raise ValueError("candleCount must be 60..10000 and interval 1..1440")
+        if rules.get("drawdownType", "static") not in {"static", "trailing"}:
+            raise ValueError("drawdownType must be static or trailing")
+        strategy = get_strategy(strategy_type)
+        if strategy is None:
+            raise ValueError(f"unknown strategy type: {strategy_type}")
+        genes = strategy.clamp_genes(params)
+        candles, source = await asyncio.to_thread(_backtest_candles, app, pair, interval, count)
+        if len(candles) < 120 or not ("(live)" in source or "lake cache (stale" in source):
+            raise HTTPException(status_code=424, detail="real candle history unavailable or insufficient; synthetic/replay data is not eligible")
+        split = int(len(candles) * 0.70)
+        oos = candles[split:]
+        if len(oos) < 60:
+            raise HTTPException(status_code=424, detail="out-of-sample window has fewer than 60 candles")
+        initial = float(rules.get("initialBalance"))
+        commission_bps = float(costs.get("commissionBps"))
+        cfg = BacktestConfig(initial_balance_usd=initial, bar_minutes=interval,
+                             maker_fee_rate=commission_bps / 10000, taker_fee_rate=commission_bps / 10000,
+                             slippage_bps=0.0)
+        result = await asyncio.to_thread(run_backtest, strategy, genes, oos, cfg, pair)
+        if not result.ok:
+            raise HTTPException(status_code=424, detail=result.error or "OOS backtest failed")
+        trades = [vars(t) for t in result.trades]
+        candidate_params = body.get("candidateParams") or []
+        if not isinstance(candidate_params, list) or len(candidate_params) > 20 or any(not isinstance(item, dict) for item in candidate_params):
+            raise ValueError("candidateParams must be a list of up to 20 parameter objects; all sets are rerun on server OOS candles")
+        tested = [result]
+        for candidate in candidate_params:
+            candidate_genes = strategy.clamp_genes(candidate)
+            candidate_result = await asyncio.to_thread(run_backtest, strategy, candidate_genes, oos, cfg, pair)
+            if not candidate_result.ok:
+                raise HTTPException(status_code=424, detail=f"candidate OOS backtest failed: {candidate_result.error}")
+            tested.append(candidate_result)
+        candidate_returns = None
+        if len(tested) > 1:
+            curves = [{point["time"]: float(point["balance"]) for point in item.equity_curve} for item in tested]
+            common_times = sorted(set.intersection(*(set(curve) for curve in curves)))
+            if len(common_times) >= 17:
+                candidate_returns = []
+                previous = [float(initial)] * len(curves)
+                for timestamp in common_times:
+                    values = [curve[timestamp] for curve in curves]
+                    candidate_returns.append([(value / base - 1.0) if base else 0.0 for value, base in zip(values, previous)])
+                    previous = values
+        stats = await asyncio.to_thread(run_autotest, trades, rules, runs, costs, candidate_returns, len(tested))
+        validation_id = str(uuid.uuid4())
+        record = {"validation_id": validation_id, "strategy_name": strategy.name,
+                  "challenge_name": str(body["challengeName"]).strip(), "badge": stats["badge"], "metrics": stats,
+                  "rules": rules, "params": {"strategyType": strategy_type, "pair": pair, "interval": interval, "params": genes, "testedCandidateParams": candidate_params},
+                  "trades": trades, "created_at": int(time.time())}
+        if not record["challenge_name"]:
+            raise ValueError("challengeName is required")
+        app.lake.save_prop_validation(record)
+        return {"validationId": validation_id, "strategyName": strategy.name, "challengeName": record["challenge_name"],
+                "source": source, "oosCandles": len(oos), "metrics": stats, "badge": stats["badge"]}
+    except HTTPException:
+        raise
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/api/propfirm/challenges/start/{validation_id}")
+def propfirm_start_challenge(request: Request, validation_id: str):
+    import uuid
+
+    app = _app(request)
+    if app.lake.get_active_prop_challenge():
+        raise HTTPException(status_code=409, detail="a paper challenge is already active")
+    validation = app.lake.get_prop_validation(validation_id)
+    if not validation or validation["badge"] != "Validiert / Robust":
+        raise HTTPException(status_code=412, detail="only a server-persisted Robust validation can start")
+    setup = validation["params"]
+    rules = validation["rules"]
+    try:
+        instance = app.engine.start_instance(
+            strategy_type=setup["strategyType"], name=f"Prop Paper · {validation['challengeName']}",
+            symbol=setup["pair"], interval_min=int(setup["interval"]), params=setup["params"],
+            mode="paper", initial_balance=float(rules["initialBalance"]), genome_source=f"propfirm:{validation_id}")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"could not start isolated paper strategy: {str(exc)[:180]}") from exc
+    challenge_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    state = {"validationId": validation_id, "challengeName": validation["challengeName"], "strategyName": validation["strategyName"], "rules": rules, "instanceId": instance["id"], "pair": setup["pair"],
+             "initialBalance": float(rules["initialBalance"]), "balance": float(rules["initialBalance"]),
+             "equity": float(rules["initialBalance"]), "dayStartBalance": float(rules["initialBalance"]),
+             "dayStartEquity": float(rules["initialBalance"]), "utcDay": now.date().isoformat(),
+             "highWaterMark": float(rules["initialBalance"]), "tradingDays": 0, "status": "running",
+             "openPosition": False, "lastCheckedAt": now.isoformat(), "executionIsolation": "server-paper-only"}
+    app.lake.save_prop_paper_challenge(challenge_id, validation_id, state)
+    app.bus.emit("info", "PropFirmPaper", f"isolated paper challenge started: {validation['challengeName']}", instance["id"])
+    return {"challengeId": challenge_id, "instanceId": instance["id"], "status": "running", "state": state}
+
+
+@router.get("/api/propfirm/challenges/active")
+def propfirm_active_challenge(request: Request):
+    return {"challenge": _app(request).lake.get_active_prop_challenge()}
+
+
+@router.post("/api/propfirm/challenges/stop")
+def propfirm_stop_challenge(request: Request):
+    app = _app(request)
+    challenge = app.lake.get_active_prop_challenge()
+    if not challenge:
+        raise HTTPException(status_code=404, detail="no active paper challenge")
+    state = challenge["state"]
+    state["status"] = "stopped"
+    app.engine.stop_instance(state["instanceId"], "PROP_FIRM_CHALLENGE_STOPPED")
+    trades = app.lake.trades_for(instance_id=state["instanceId"], mode="paper", limit=10000)
+    state["balance"] = float(state["initialBalance"]) + sum(float(t.get("net_pnl") or 0) for t in trades)
+    state["equity"] = state["balance"]
+    state["openPosition"] = False
+    state["openPositionDetails"] = None
+    app.lake.save_prop_paper_challenge(challenge["challengeId"], challenge["validationId"], state, "stopped")
+    return {"challengeId": challenge["challengeId"], "status": "stopped", "state": state}
 
 
 def _credentials_status(app: AppState) -> Dict[str, Any]:
@@ -140,6 +329,8 @@ def kraken_status(request: Request):
         "credentialsStatus": _credentials_status(app),
         "paperTrading": app.settings.execution_mode == "paper",
         "mode": app.settings.execution_mode,
+        "liveTradingEnabled": app.settings.live_trading_enabled,
+        "liveCredentialsVerified": app.settings.live_credentials_verified,
         "reconnectAttempts": ws_state["reconnectAttempts"],
         "cachedTickers": ws_state["cachedTickers"],
     }
@@ -154,11 +345,27 @@ def credentials_status(request: Request):
 async def toggle_mode(request: Request):
     app = _app(request)
     body = await request.json()
-    to_live = body.get("paperTrading") is False
+    if not isinstance(body, dict) or not isinstance(body.get("paperTrading"), bool):
+        raise HTTPException(status_code=422, detail="body must include boolean paperTrading")
+    to_live = body["paperTrading"] is False
     if to_live:
         _require_session(request)  # passkey-gated per blueprint
-        if not (app.settings.spot.configured or app.settings.futures.configured):
-            raise HTTPException(status_code=412, detail="cannot switch to live: no Kraken credentials configured")
+        if not app.settings.live_trading_enabled:
+            raise HTTPException(status_code=423, detail="live trading disabled by ALPHA_LIVE_TRADING_ENABLED server setting")
+        if not (app.settings.spot.configured and app.settings.futures.configured):
+            raise HTTPException(status_code=412, detail="cannot switch to live: both Kraken Spot and Futures credentials are required")
+        try:
+            spot_check = app.engine.spot.balance()
+            from app.kraken.futures_client import KrakenFuturesClient
+            futures_check = KrakenFuturesClient(app.settings).accounts()
+            if not spot_check or not futures_check:
+                raise ValueError("empty authenticated account response")
+        except Exception as exc:
+            app.settings.live_credentials_verified = False
+            raise HTTPException(status_code=412, detail=f"live key verification failed for Spot or Futures ({type(exc).__name__}); staying in paper mode") from exc
+        app.settings.live_credentials_verified = True
+    else:
+        app.settings.live_credentials_verified = False
     app.settings.execution_mode = "live" if to_live else "paper"
     app.bus.emit("warn", "ModeToggle", f"execution mode -> {app.settings.execution_mode}")
     return {"success": True, "paperTrading": not to_live, "mode": app.settings.execution_mode}
@@ -568,10 +775,7 @@ def spot_ledger_entries(request: Request, asset: Optional[str] = None, type: Opt
 async def spot_place_order(request: Request):
     """Place a REAL Spot order (passkey-gated). Body: {pair, side, ordertype,
     volume, price?, price2?, oflags?, validate?, leverage?}. validate=true dry-runs."""
-    app = _app(request)
-    _require_session(request)
-    if not app.settings.spot.configured:
-        raise HTTPException(status_code=412, detail="Kraken Spot credentials not configured")
+    app = _require_live_execution(request, "spot")
     body = await request.json()
     try:
         pair = body["pair"]
@@ -598,10 +802,7 @@ async def spot_place_order(request: Request):
 
 @router.post("/api/kraken/spot/orders/{txid}/cancel")
 def spot_cancel_order(request: Request, txid: str):
-    app = _app(request)
-    _require_session(request)
-    if not app.settings.spot.configured:
-        raise HTTPException(status_code=412, detail="Kraken Spot credentials not configured")
+    app = _require_live_execution(request, "spot")
     try:
         return app.engine.spot.cancel_order(txid).get("result", {})
     except KrakenError as e:
@@ -610,10 +811,7 @@ def spot_cancel_order(request: Request, txid: str):
 
 @router.post("/api/kraken/spot/orders/cancel-all")
 def spot_cancel_all(request: Request):
-    app = _app(request)
-    _require_session(request)
-    if not app.settings.spot.configured:
-        raise HTTPException(status_code=412, detail="Kraken Spot credentials not configured")
+    app = _require_live_execution(request, "spot")
     try:
         res = app.engine.spot.cancel_all().get("result", {})
     except KrakenError as e:
@@ -705,10 +903,7 @@ async def futures_place_order(request: Request):
     triggerSignal?}. `pair: "BTC/USD"` auto-maps to PF_XBTUSD."""
     from app.kraken.futures_client import KrakenFuturesClient
 
-    app = _app(request)
-    _require_session(request)
-    if not app.settings.futures.configured:
-        raise HTTPException(status_code=412, detail="Kraken Futures credentials not configured")
+    app = _require_live_execution(request, "futures")
     body = await request.json()
     symbol = body.get("symbol") or (KrakenFuturesClient.symbol_to_contract(body["pair"]) if body.get("pair") else None)
     try:
@@ -737,10 +932,7 @@ async def futures_place_order(request: Request):
 @router.post("/api/kraken/futures/orders/cancel")
 async def futures_cancel_order(request: Request):
     """Cancel one futures order. Body: {orderId?, cliOrdId?, symbol?}."""
-    app = _app(request)
-    _require_session(request)
-    if not app.settings.futures.configured:
-        raise HTTPException(status_code=412, detail="Kraken Futures credentials not configured")
+    app = _require_live_execution(request, "futures")
     body = await request.json()
     try:
         return _fut(request).cancel_order(order_id=body.get("orderId"), symbol=body.get("symbol"), cli_ord_id=body.get("cliOrdId"))
@@ -753,10 +945,7 @@ async def futures_cancel_order(request: Request):
 @router.post("/api/kraken/futures/orders/cancel-all")
 async def futures_cancel_all(request: Request):
     """Cancel all futures open orders. Optional body: {symbol} to scope one contract."""
-    app = _app(request)
-    _require_session(request)
-    if not app.settings.futures.configured:
-        raise HTTPException(status_code=412, detail="Kraken Futures credentials not configured")
+    app = _require_live_execution(request, "futures")
     body = {}
     try:
         if request.headers.get("content-type", "").startswith("application/json"):
@@ -777,10 +966,7 @@ async def futures_close_position(request: Request):
     Body: {symbol|pair, size?} — size omitted closes the full position."""
     from app.kraken.futures_client import KrakenFuturesClient
 
-    app = _app(request)
-    _require_session(request)
-    if not app.settings.futures.configured:
-        raise HTTPException(status_code=412, detail="Kraken Futures credentials not configured")
+    app = _require_live_execution(request, "futures")
     body = await request.json()
     symbol = body.get("symbol") or (KrakenFuturesClient.symbol_to_contract(body["pair"]) if body.get("pair") else None)
     if not symbol:
@@ -2789,6 +2975,9 @@ async def run_control(request: Request):
     if action in ("start", "resume"):
         row = app.lake.get_instance(instance_id) if instance_id else None
         if row:
+            if row.get("mode") == "live":
+                kind = "futures" if str(row.get("market_type", "")).upper() == "PERP" else "spot"
+                _require_live_execution(request, kind)
             return {"success": True, "result": app.engine.resume_instance(row["id"])}
         raise HTTPException(status_code=422, detail="provide an instance id to start")
     if action in ("stop", "pause"):

@@ -20,6 +20,7 @@ async def lifespan(app: FastAPI):
     state.start_background()
     app.state.alpha = state
     yield
+    state.propfirm_watchdog.stop()
     state.ws.stop()
     state.lake.close()
 

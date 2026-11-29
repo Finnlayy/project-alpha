@@ -25,6 +25,21 @@
   background: rgba(16, 185, 129, 0.4);
 }
 
+/* Visible keyboard focus and respect the user's motion preference. */
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid #34d399;
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
 /* Kraken OHLC Stream Animation Glows */
 @keyframes krakenGlowPulseGreen {
   0%, 100% {

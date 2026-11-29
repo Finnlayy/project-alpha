@@ -151,6 +151,16 @@ export const NAV_TABS: NavTab[] = [
     iconClass: "text-cyan-400",
     badgeClass: "bg-cyan-950/80 text-cyan-300",
   },
+  {
+    id: "propfirm",
+    page: "propfirm",
+    label: "Prop-Firm Autotest",
+    badge: "OOS / MC",
+    icon: "ShieldCheck",
+    activeClass: "bg-amber-950/70 text-amber-300 shadow-sm border border-amber-700/80 font-bold",
+    iconClass: "text-amber-400",
+    badgeClass: "bg-amber-950/80 text-amber-300",
+  },
 ];
 
 /**

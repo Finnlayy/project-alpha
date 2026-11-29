@@ -149,6 +149,11 @@ class TradingEngine:
                     retired_at=rt.state.retired_at,
                 )
         self.m8.states[row["id"]] = rt.state
+        challenge = self.lake.get_active_prop_challenge()
+        if challenge and challenge["state"].get("instanceId") == row["id"]:
+            saved_position = challenge["state"].get("openPositionDetails")
+            if isinstance(saved_position, dict):
+                rt.position = saved_position
         with self._lock:
             self.instances[row["id"]] = rt
         if row["status"] == "active" and rt.state.status != "RETIRED":
@@ -772,6 +777,12 @@ class TradingEngine:
 
         spec = rt.spec
         is_perp = spec.get("market_type") == "PERP"
+        if not self.settings.live_trading_enabled or self.settings.execution_mode != "live" or not self.settings.live_credentials_verified:
+            self.bus.emit("warn", "LiveGuard", "external order blocked: server live flag and LIVE mode are both required", spec["id"])
+            return
+        if not (self.settings.spot.configured and self.settings.futures.configured):
+            self.bus.emit("error", "LiveGuard", "external order blocked: both Spot and Futures key pairs must be configured", spec["id"])
+            return
         try:
             if action == "open" and sizing is not None:
                 side = "buy" if sizing.direction == "LONG" else "sell"

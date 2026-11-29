@@ -2,7 +2,7 @@
 // Zero-Dummy rule: on network/HTTP failure these helpers return null /
 // {ok:false} with a reason — never fabricated data. Components render explicit
 // offline/empty states when they receive null.
-import { KrakenDualCredentialsStatus, QueueMatrixData, StrategyQueueMatrix } from "../types";
+import { ExecutionLog, KrakenDualCredentialsStatus, MarketTicker, QueueMatrixData, RunnerMetrics, StrategyPnL, StrategyQueueMatrix, TradeOrder } from "../types";
 import { WorkerBotData } from "../types/trading";
 
 function asNumber(value: unknown, fallback = 0): number {
@@ -126,6 +126,8 @@ export interface DashboardInitResponse {
   uptime: number;
   timestamp: string;
   isPaperTrading: boolean;
+  liveTradingEnabled?: boolean;
+  liveCredentialsVerified?: boolean;
   hasCredentials: boolean;
   hasSpotCredentials?: boolean;
   hasFuturesCredentials?: boolean;
@@ -140,12 +142,31 @@ export interface DashboardInitResponse {
   market_feed?: string;
 }
 
+export interface PropFirmChallengeSnapshot {
+  challengeId: string;
+  validationId: string;
+  state: Record<string, unknown>;
+  updatedAt: number;
+}
+
+export interface DashboardSnapshotResponse {
+  timestamp: string;
+  init: DashboardInitResponse;
+  status: KrakenStatusResponse;
+  market: MarketTicker[];
+  activity: { logs: ExecutionLog[]; metrics: RunnerMetrics; orders: TradeOrder[]; balances: Record<string, number>; strategyPnL?: StrategyPnL[] };
+  queues: { paper: QueueMatrixData; live: QueueMatrixData };
+  challenge: PropFirmChallengeSnapshot | null;
+}
+
 export interface KrakenStatusResponse {
   connected: boolean;
   ohlcStreamConnected?: boolean;
   wsConnected?: boolean;
   restLatencyMs?: number | null;
   restAvailable?: boolean;
+  liveTradingEnabled?: boolean;
+  liveCredentialsVerified?: boolean;
   hasCredentials: boolean;
   hasSpotCredentials: boolean;
   hasFuturesCredentials: boolean;
