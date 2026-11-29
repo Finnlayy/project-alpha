@@ -15,6 +15,8 @@ import { safeFetchJson, safeMutation, DashboardSnapshotResponse, KrakenStatusRes
 import NavBar from "./components/NavBar";
 import ErrorBoundary from "./components/ErrorBoundary";
 import KrakenDualAuthModal from "./components/KrakenDualAuthModal";
+const LiveShow = lazy(() => import('./show/LiveShow'));
+
 const MetricsPanel = lazy(() => import("./components/MetricsPanel"));
 const TerminalPanel = lazy(() => import("./components/TerminalPanel"));
 const StrategyEditor = lazy(() => import("./components/StrategyEditor"));
@@ -35,7 +37,7 @@ const PropFirmPanel = lazy(() => import("./components/propfirm/PropFirmPanel"));
 
 export default function App() {
   // Page Navigation State: 'arena' | 'overview' | 'health' | 'regime' | 'execution' | 'academy' | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues' | 'ledgers' | 'datalake'
-  const [activePage, setActivePage] = useState<AlphaPage>('arena');
+  const [activePage, setActivePage] = useState<AlphaPage>(() => new URLSearchParams(window.location.search).get('view') === 'show' ? 'show' : 'arena');
 
   const [strategies, setStrategies] = useState<TradingStrategy[]>([]);
   const [selectedStrategy, setSelectedStrategy] = useState<TradingStrategy | null>(null);
@@ -1001,6 +1003,8 @@ export default function App() {
             >
               <ExecutionRiskPanel />
             </motion.div>
+          ) : activePage === 'show' ? (
+            <LiveShow />
           ) : activePage === 'academy' ? (
             /* ======================================================== */
             /* PILLAR D: ACADEMY, STRESS DRILLS & REGISTRY (M-04..08,13)*/

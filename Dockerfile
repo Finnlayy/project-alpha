@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # application
 COPY app ./app
+COPY public/show/roster.json ./public/show/roster.json
 COPY bin ./bin
 COPY data /data
 

@@ -42,6 +42,7 @@ export function formatTimeframe(intervalMinutesOrSecs?: number | null): string {
 
 /** Every top-level view the shell can render. Single source of truth for nav. */
 export type AlphaPage =
+  | "show"
   | 'arena' | 'overview' | 'health' | 'regime' | 'execution' | 'academy'
   | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues'
   | 'ledgers' | 'datalake' | 'propfirm';
