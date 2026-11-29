@@ -44,7 +44,7 @@ export function formatTimeframe(intervalMinutesOrSecs?: number | null): string {
 export type AlphaPage =
   | 'arena' | 'overview' | 'health' | 'regime' | 'execution' | 'academy'
   | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues'
-  | 'ledgers' | 'datalake';
+  | 'ledgers' | 'datalake' | 'propfirm';
 
 export interface MarketTicker {
   pair: string;

@@ -213,6 +213,11 @@ def simulate_live_transport(intent: OrderIntent, spec: Dict[str, Any],
     settings = SimpleNamespace(
         spot=SimpleNamespace(configured=True),
         futures=SimpleNamespace(configured=True),
+        # This routine exercises the guarded live serializer only with capture
+        # transports above; no exchange network client can be reached here.
+        live_trading_enabled=True,
+        live_credentials_verified=True,
+        execution_mode="live",
     )
 
     # Build the engine shell without starting it (no scheduler, no lake writes).

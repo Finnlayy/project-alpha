@@ -110,6 +110,15 @@ CREATE TABLE IF NOT EXISTS order_tickets (
 CREATE TABLE IF NOT EXISTS paper_accounts (
     mode VARCHAR PRIMARY KEY, balance_usd DOUBLE, updated_at BIGINT
 );
+CREATE TABLE IF NOT EXISTS propfirm_validations (
+    validation_id VARCHAR PRIMARY KEY, strategy_name VARCHAR, challenge_name VARCHAR,
+    badge VARCHAR, metrics_json VARCHAR, rules_json VARCHAR, params_json VARCHAR,
+    trades_json VARCHAR, created_at BIGINT
+);
+CREATE TABLE IF NOT EXISTS propfirm_paper_challenges (
+    challenge_id VARCHAR PRIMARY KEY, validation_id VARCHAR, status VARCHAR,
+    state_json VARCHAR, updated_at BIGINT
+);
 -- Agent personas (the "soul" of a Battle Arena agent) -----------------------
 CREATE TABLE IF NOT EXISTS agents (
     id VARCHAR PRIMARY KEY,
@@ -175,6 +184,61 @@ class DataLake:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def save_prop_validation(self, record: Dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO propfirm_validations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [record["validation_id"], record["strategy_name"], record["challenge_name"], record["badge"],
+                 json.dumps(record["metrics"], separators=(",", ":")),
+                 json.dumps(record["rules"], separators=(",", ":")),
+                 json.dumps(record["params"], separators=(",", ":")),
+                 json.dumps(record["trades"], separators=(",", ":")), record["created_at"]],
+            )
+
+    def list_prop_validations(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT validation_id, strategy_name, challenge_name, badge, metrics_json, rules_json, params_json, created_at FROM propfirm_validations ORDER BY created_at DESC"
+            ).fetchall()
+        return [{"validationId": r[0], "strategyName": r[1], "challengeName": r[2], "badge": r[3],
+                 "metrics": json.loads(r[4]), "rules": json.loads(r[5]), "params": json.loads(r[6]), "createdAt": r[7]} for r in rows]
+
+    def _prop_challenge_row(self, running_only: bool) -> Optional[Dict[str, Any]]:
+        query = "SELECT challenge_id, validation_id, state_json, updated_at FROM propfirm_paper_challenges"
+        if running_only:
+            query += " WHERE status='running'"
+        query += " ORDER BY updated_at DESC LIMIT 1"
+        with self._lock:
+            row = self._conn.execute(query).fetchone()
+        if not row:
+            return None
+        return {"challengeId": row[0], "validationId": row[1], "state": json.loads(row[2]), "updatedAt": row[3]}
+
+    def get_active_prop_challenge(self) -> Optional[Dict[str, Any]]:
+        return self._prop_challenge_row(running_only=True)
+
+    def get_latest_prop_challenge(self) -> Optional[Dict[str, Any]]:
+        return self._prop_challenge_row(running_only=False)
+
+    def save_prop_paper_challenge(self, challenge_id: str, validation_id: str, state: Dict[str, Any], status: str = "running") -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO propfirm_paper_challenges VALUES (?, ?, ?, ?, ?)",
+                [challenge_id, validation_id, status, json.dumps(state, separators=(",", ":")), int(time.time())],
+            )
+
+    def get_prop_validation(self, validation_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT validation_id, strategy_name, challenge_name, badge, metrics_json, rules_json, params_json, trades_json, created_at FROM propfirm_validations WHERE validation_id=?",
+                [validation_id],
+            ).fetchone()
+        if not row:
+            return None
+        return {"validationId": row[0], "strategyName": row[1], "challengeName": row[2], "badge": row[3],
+                "metrics": json.loads(row[4]), "rules": json.loads(row[5]), "params": json.loads(row[6]),
+                "trades": json.loads(row[7]), "createdAt": row[8]}
 
     # ------------------------------------------------------------------ candles
     def upsert_candles(self, symbol: str, interval_min: int, rows: List[Dict[str, Any]]) -> int:

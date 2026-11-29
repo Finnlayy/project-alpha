@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef, lazy, Suspense } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { 
   Terminal as TerminalIcon, Cpu, ShieldAlert, BarChart2, Zap, 
@@ -11,26 +11,27 @@ import {
 
 import { AlphaPage, TradingStrategy, MarketTicker, ExecutionLog, TradeOrder, RunnerMetrics, StrategyPnL, QueueMatrixData, formatTimeframe, KrakenDualCredentialsStatus } from "./types";
 import { getLedgerCurrency, getCurrencySymbol } from "./lib/symbolNormalizer";
-import { safeFetchJson, DashboardInitResponse, KrakenStatusResponse, normalizeQueueMatrix } from "./lib/api";
-import MetricsPanel from "./components/MetricsPanel";
+import { safeFetchJson, safeMutation, DashboardSnapshotResponse, KrakenStatusResponse, PropFirmChallengeSnapshot, normalizeQueueMatrix } from "./lib/api";
 import NavBar from "./components/NavBar";
 import ErrorBoundary from "./components/ErrorBoundary";
-import TerminalPanel from "./components/TerminalPanel";
-import StrategyEditor from "./components/StrategyEditor";
-import AIReviewer from "./components/AIReviewer";
-import MarketPanel from "./components/MarketPanel";
-import { BacktestingPanel } from "./components/BacktestingPanel";
-import { GeneticOptimizerPanel } from "./components/GeneticOptimizerPanel";
-import QueueMatrixPanel from "./components/QueueMatrixPanel";
-import KrakenLedgersPanel from "./components/KrakenLedgersPanel";
 import KrakenDualAuthModal from "./components/KrakenDualAuthModal";
-import { DataLakePanel } from "./components/DataLakePanel";
-import { SystemHealthPanel } from "./components/quant/SystemHealthPanel";
-import { QuantitativeRegimePanel } from "./components/quant/QuantitativeRegimePanel";
-import { ExecutionRiskPanel } from "./components/quant/ExecutionRiskPanel";
-import { AcademyRegistryPanel } from "./components/quant/AcademyRegistryPanel";
-import { WorkerBotSwarmPanel } from "./components/quant/WorkerBotSwarmPanel";
-import ArenaOverlay from "./components/arena/ArenaOverlay";
+const MetricsPanel = lazy(() => import("./components/MetricsPanel"));
+const TerminalPanel = lazy(() => import("./components/TerminalPanel"));
+const StrategyEditor = lazy(() => import("./components/StrategyEditor"));
+const AIReviewer = lazy(() => import("./components/AIReviewer"));
+const MarketPanel = lazy(() => import("./components/MarketPanel"));
+const BacktestingPanel = lazy(() => import("./components/BacktestingPanel").then(m => ({ default: m.BacktestingPanel })));
+const GeneticOptimizerPanel = lazy(() => import("./components/GeneticOptimizerPanel").then(m => ({ default: m.GeneticOptimizerPanel })));
+const QueueMatrixPanel = lazy(() => import("./components/QueueMatrixPanel"));
+const KrakenLedgersPanel = lazy(() => import("./components/KrakenLedgersPanel"));
+const DataLakePanel = lazy(() => import("./components/DataLakePanel").then(m => ({ default: m.DataLakePanel })));
+const SystemHealthPanel = lazy(() => import("./components/quant/SystemHealthPanel").then(m => ({ default: m.SystemHealthPanel })));
+const QuantitativeRegimePanel = lazy(() => import("./components/quant/QuantitativeRegimePanel").then(m => ({ default: m.QuantitativeRegimePanel })));
+const ExecutionRiskPanel = lazy(() => import("./components/quant/ExecutionRiskPanel").then(m => ({ default: m.ExecutionRiskPanel })));
+const AcademyRegistryPanel = lazy(() => import("./components/quant/AcademyRegistryPanel").then(m => ({ default: m.AcademyRegistryPanel })));
+const WorkerBotSwarmPanel = lazy(() => import("./components/quant/WorkerBotSwarmPanel").then(m => ({ default: m.WorkerBotSwarmPanel })));
+const ArenaOverlay = lazy(() => import("./components/arena/ArenaOverlay"));
+const PropFirmPanel = lazy(() => import("./components/propfirm/PropFirmPanel"));
 
 export default function App() {
   // Page Navigation State: 'arena' | 'overview' | 'health' | 'regime' | 'execution' | 'academy' | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues' | 'ledgers' | 'datalake'
@@ -46,6 +47,7 @@ export default function App() {
   const [strategyPnL, setStrategyPnL] = useState<StrategyPnL[]>([]);
   const [queueMatrices, setQueueMatrices] = useState<{ paper: QueueMatrixData; live: QueueMatrixData } | null>(null);
   const [isPaperTrading, setIsPaperTrading] = useState<boolean>(true);
+  const [liveTradingEnabled, setLiveTradingEnabled] = useState(false);
   const [hasKrakenKeys, setHasKrakenKeys] = useState<boolean>(false);
   const [hasKrakenSpotKeys, setHasKrakenSpotKeys] = useState<boolean>(false);
   const [hasKrakenFuturesKeys, setHasKrakenFuturesKeys] = useState<boolean>(false);
@@ -53,6 +55,10 @@ export default function App() {
   const [isKrakenOhlcStreamOnline, setIsKrakenOhlcStreamOnline] = useState<boolean>(true);
   const [showKrakenCredentialsModal, setShowKrakenCredentialsModal] = useState<boolean>(false);
   const [isTogglingMode, setIsTogglingMode] = useState<boolean>(false);
+  const pollingRef = useRef(false);
+  const [lastRefreshAt, setLastRefreshAt] = useState<number | null>(null);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [propChallenge, setPropChallenge] = useState<PropFirmChallengeSnapshot | null>(null);
   
   // Historical portfolio values for charting
   const [portfolioHistory, setPortfolioHistory] = useState<{ time: string; balance: number }[]>([]);
@@ -70,42 +76,49 @@ export default function App() {
 
   // Fast Non-Blocking Dashboard Initialization & Polling
   useEffect(() => {
-    // 1. Ultra-fast initial metadata (<100ms)
-    fetchDashboardInit();
-
-    // 2. Parallel non-blocking initial data fetch
-    fetchStrategies();
-    fetchTickers();
-    fetchLogsAndMetrics();
-    fetchQueueMatrices();
-    fetchKrakenStatus();
-
-    // 3. Resilient background polling (throttled when tab is hidden)
-    const interval = setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-        return;
+    // One aggregated snapshot call replaces separate status/metrics/market/queue polls.
+    const refreshDashboard = async () => {
+      if (pollingRef.current) return;
+      pollingRef.current = true;
+      try {
+        const data = await safeFetchJson<DashboardSnapshotResponse>("/api/dashboard/snapshot", undefined, 8000);
+        const ok = Boolean(data?.init && data.status && data.activity && data.queues && Array.isArray(data.market));
+        setRefreshFailed(!ok);
+        if (data) {
+          setIsPaperTrading(data.status.paperTrading);
+          setLiveTradingEnabled(data.status.liveTradingEnabled ?? false);
+          setHasKrakenKeys(data.status.hasCredentials);
+          setHasKrakenSpotKeys(data.status.hasSpotCredentials);
+          setHasKrakenFuturesKeys(data.status.hasFuturesCredentials);
+          setKrakenCredentialsStatus(data.status.credentialsStatus);
+          setIsKrakenOhlcStreamOnline(data.status.ohlcStreamConnected ?? data.status.connected);
+          setTickers(data.market);
+          setLogs(data.activity.logs || []);
+          setMetrics(data.activity.metrics || null);
+          setOrders(data.activity.orders || []);
+          setBalances(data.activity.balances || null);
+          setStrategyPnL(data.activity.strategyPnL || []);
+          setPropChallenge(data.challenge);
+          setQueueMatrices({ paper: normalizeQueueMatrix(data.queues.paper, "paper"), live: normalizeQueueMatrix(data.queues.live, "live") });
+        }
+        if (ok) setLastRefreshAt(Date.now());
+      } finally {
+        pollingRef.current = false;
       }
-      fetchTickers();
-      fetchLogsAndMetrics();
-      fetchQueueMatrices();
-      fetchKrakenStatus();
+    };
+    void fetchStrategies();
+    void refreshDashboard();
+
+    // Resilient polling (6s minimum cadence, throttled while hidden).
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshDashboard();
     }, 6000);
 
     return () => clearInterval(interval);
   }, []);
 
-  const fetchDashboardInit = async () => {
-    const data = await safeFetchJson<DashboardInitResponse>("/api/dashboard/init");
-    if (data) {
-      setIsPaperTrading(data.isPaperTrading);
-      setHasKrakenKeys(data.hasCredentials);
-      if (data.hasSpotCredentials !== undefined) setHasKrakenSpotKeys(data.hasSpotCredentials);
-      if (data.hasFuturesCredentials !== undefined) setHasKrakenFuturesKeys(data.hasFuturesCredentials);
-      if (data.credentialsStatus) setKrakenCredentialsStatus(data.credentialsStatus);
-    }
-  };
-
-  const fetchKrakenStatus = async () => {
+  const fetchKrakenStatus = async (): Promise<boolean> => {
     const data = await safeFetchJson<KrakenStatusResponse>("/api/kraken/status");
     if (data) {
       setIsPaperTrading(data.paperTrading);
@@ -121,9 +134,10 @@ export default function App() {
     } else {
       setIsKrakenOhlcStreamOnline(false);
     }
+    return data !== null;
   };
 
-  const fetchQueueMatrices = async () => {
+  const fetchQueueMatrices = async (): Promise<boolean> => {
     const data = await safeFetchJson<{
       paper: QueueMatrixData;
       live: QueueMatrixData;
@@ -134,22 +148,31 @@ export default function App() {
         live: normalizeQueueMatrix(data.live, "live"),
       });
     }
+    return data !== null;
   };
 
   const handleTogglePaperTrading = async (newVal: boolean) => {
+    if (isTogglingMode || newVal === isPaperTrading) return;
+    if (!newVal) {
+      if (!liveTradingEnabled) {
+        window.alert("Live-Modus ist serverseitig gesperrt. ALPHA_LIVE_TRADING_ENABLED muss vom Betreiber aktiviert werden.");
+        return;
+      }
+      if (!hasKrakenKeys || !hasKrakenSpotKeys || !hasKrakenFuturesKeys) {
+        window.alert("Live-Modus gesperrt: Bitte zuerst beide Kraken-Zugangsdaten konfigurieren und den Status aktualisieren.");
+        return;
+      }
+      const confirmed = window.confirm("LIVE-TRADING AKTIVIEREN? Ab jetzt können echte Orders und Verluste entstehen. Fortfahren?");
+      if (!confirmed) return;
+    }
     setIsTogglingMode(true);
     try {
-      const res = await fetch("/api/kraken/toggle-mode", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paperTrading: newVal })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setIsPaperTrading(data.paperTrading);
-      }
+      const result = await safeMutation<{ paperTrading: boolean }>("/api/kraken/toggle-mode", "POST", { paperTrading: newVal }, 8000);
+      if (!result.ok || typeof result.data?.paperTrading !== "boolean") throw new Error(result.error || "Ungültige Antwort vom Backend");
+      setIsPaperTrading(result.data.paperTrading);
     } catch (err) {
       console.error("Failed to toggle trading mode:", err);
+      window.alert(`Trading-Modus konnte nicht geändert werden: ${err instanceof Error ? err.message : "Verbindungsfehler"}`);
     } finally {
       setIsTogglingMode(false);
     }
@@ -160,14 +183,14 @@ export default function App() {
     if (metrics) {
       const timeStr = new Date().toLocaleTimeString(undefined, { hour12: false });
       setPortfolioHistory(prev => {
-        const next = [...prev, { time: timeStr, balance: (metrics as any).portfolioUSD || 0 }];
+        const next = [...prev, { time: timeStr, balance: metrics.portfolioUSD || 0 }];
         if (next.length > 20) next.shift(); // Keep last 20 ticks
         return next;
       });
     }
   }, [metrics]);
 
-  const fetchStrategies = async () => {
+  const fetchStrategies = async (): Promise<boolean> => {
     const data = await safeFetchJson<TradingStrategy[]>("/api/strategies");
     if (data && Array.isArray(data)) {
       const sanitized = data.map((s, i) => ({
@@ -186,16 +209,18 @@ export default function App() {
         return null;
       });
     }
+    return Array.isArray(data);
   };
 
-  const fetchTickers = async () => {
+  const fetchTickers = async (): Promise<boolean> => {
     const data = await safeFetchJson<MarketTicker[]>("/api/market-data");
     if (data) {
       setTickers(data);
     }
+    return Array.isArray(data);
   };
 
-  const fetchLogsAndMetrics = async () => {
+  const fetchLogsAndMetrics = async (): Promise<boolean> => {
     const data = await safeFetchJson<{
       logs: ExecutionLog[];
       metrics: RunnerMetrics;
@@ -213,6 +238,7 @@ export default function App() {
         setStrategyPnL(data.strategyPnL);
       }
     }
+    return data !== null;
   };
 
   // ACTIONS
@@ -396,6 +422,12 @@ export default function App() {
 
         {/* Global telemetry stats & Queue Status in header */}
         <div className="flex items-center space-x-3 sm:space-x-4">
+          <div role="status" aria-live="polite" className={`text-[10px] font-mono ${refreshFailed ? "text-rose-300" : "text-zinc-500"}`} title={lastRefreshAt ? `Letztes erfolgreiches Update: ${new Date(lastRefreshAt).toLocaleTimeString()}` : "Noch keine erfolgreiche Aktualisierung"}>
+            {refreshFailed ? "API VERBINDUNG FEHLERHAFT" : lastRefreshAt ? `AKTUALISIERT ${new Date(lastRefreshAt).toLocaleTimeString()}` : "DATEN WERDEN GELADEN"}
+          </div>
+          <button type="button" id="execution-mode-toggle" disabled={isTogglingMode} onClick={() => void handleTogglePaperTrading(!isPaperTrading)} aria-label={isPaperTrading ? "Live-Modus aktivieren" : "Zum Paper-Modus wechseln"} className={`rounded-lg border px-3 py-1.5 text-[10px] font-mono font-bold uppercase transition-colors disabled:opacity-50 ${isPaperTrading ? "border-amber-700 bg-amber-950/60 text-amber-200 hover:bg-amber-900/60" : "border-rose-700 bg-rose-950/60 text-rose-200 hover:bg-rose-900/60"}`}>
+            {isTogglingMode ? "MODUS WECHSEL..." : isPaperTrading ? "PAPER · LIVE AKTIVIEREN" : "LIVE · ZU PAPER"}
+          </button>
           {/* Kraken Dual API Status Badge (Spot & Futures) with Animated OHLC Stream Glow */}
           <button
             id="header-kraken-dual-keys-badge"
@@ -487,6 +519,7 @@ export default function App() {
 
       {/* 2. Main Body Content Switcher with Animation */}
       <main className={`flex-1 overflow-y-auto ${activePage === 'arena' ? 'p-0' : 'p-5 sm:p-6'}`}>
+        <Suspense fallback={<div role="status" aria-live="polite" className="min-h-[45vh] grid place-items-center text-sm font-mono text-emerald-300"><div className="w-full max-w-xl space-y-3 p-6"><div className="h-5 w-48 rounded bg-zinc-800 animate-pulse"/><div className="h-28 rounded-xl bg-zinc-900 animate-pulse"/><div className="h-40 rounded-xl bg-zinc-900/70 animate-pulse"/><span className="sr-only">Ansicht wird geladen</span></div></div>}>
         <ErrorBoundary key={activePage} label={activePage}>
         <AnimatePresence mode="wait">
           {activePage === 'arena' ? (
@@ -618,7 +651,7 @@ export default function App() {
                       </div>
 
                       <div className="text-2xl font-mono font-bold text-white mt-1">
-                        {activeCurrency.symbol}{((metrics as any)?.portfolioUSD || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {activeCurrency.symbol}{(metrics?.portfolioUSD || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </div>
                     </div>
                     <div className={`px-2 py-0.5 rounded text-xs font-mono flex items-center gap-1 ${
@@ -1211,7 +1244,7 @@ export default function App() {
                     onCreateStrategy={handleCreateStrategy}
                     onDeleteStrategy={handleDeleteStrategy}
                     onToggleRun={handleToggleRun}
-                    onReloadStrategies={fetchStrategies}
+                    onReloadStrategies={async () => { await fetchStrategies(); }}
                     onArchiveStrategy={handleArchiveStrategy}
                     onRestoreStrategy={handleRestoreStrategy}
                   />
@@ -1241,7 +1274,7 @@ export default function App() {
                         await handleUpdateStrategy(strategyUpdates.id, strategyUpdates);
                       }
                     }}
-                    onReloadStrategies={fetchStrategies}
+                    onReloadStrategies={async () => { await fetchStrategies(); }}
                   />
                 </div>
               </div>
@@ -1314,7 +1347,7 @@ export default function App() {
                   }
                   setActivePage('backtesting');
                 }}
-                onReloadStrategies={fetchStrategies}
+                onReloadStrategies={async () => { await fetchStrategies(); }}
               />
             </motion.div>
           ) : activePage === 'queues' ? (
@@ -1361,6 +1394,10 @@ export default function App() {
                 onRefreshTrigger={fetchKrakenStatus}
               />
             </motion.div>
+          ) : activePage === 'propfirm' ? (
+            <motion.div key="propfirm-page" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.18 }}>
+              <PropFirmPanel pair={selectedStrategy?.assetPair || "BTC/USD"} activeChallenge={propChallenge} />
+            </motion.div>
           ) : (
             /* ======================================================== */
             /* PAGE 7: ENTERPRISE OHLCV DATA LAKE & DUCKDB COMPUTE      */
@@ -1383,6 +1420,7 @@ export default function App() {
           )}
         </AnimatePresence>
         </ErrorBoundary>
+        </Suspense>
       </main>
 
       {/* Global Kraken Dual API Architecture Modal */}

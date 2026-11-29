@@ -67,6 +67,9 @@ class Settings:
 
     # --- Mode: 'paper' (default) or 'live' ---
     execution_mode: str = "paper"
+    # Real order submission is opt-in per deployment, separate from UI mode.
+    live_trading_enabled: bool = False
+    live_credentials_verified: bool = False
 
     # --- Endpoints ---
     spot_rest: str = "https://api.kraken.com"
@@ -120,9 +123,11 @@ def load_settings() -> Settings:
     settings.spot.api_secret = _env("KRAKEN_SPOT_PRIVATE_KEY") or _env("KRAKEN_PRIVATE_KEY")
     settings.futures.api_key = _env("KRAKEN_FUTURES_API_KEY") or _env("KRAKEN_PRO_API_KEY")
     settings.futures.api_secret = _env("KRAKEN_FUTURES_PRIVATE_KEY") or _env("KRAKEN_PRO_PRIVATE_KEY")
-    settings.execution_mode = _env("ALPHA_EXECUTION_MODE", "paper").lower()
-    if settings.execution_mode not in ("paper", "live"):
-        settings.execution_mode = "paper"
+    settings.live_trading_enabled = _env("ALPHA_LIVE_TRADING_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    # Environment variables may never auto-arm real orders. A process restart
+    # always returns to paper; authenticated key validation is required again.
+    settings.execution_mode = "paper"
+    settings.live_credentials_verified = False
     settings.db_path = _env("ALPHA_DB_PATH", settings.db_path)
     settings.rp_id = _env("ALPHA_RP_ID", settings.rp_id)
     origins = _env("ALPHA_ALLOWED_ORIGINS", "")
