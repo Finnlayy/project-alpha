@@ -1,3 +1,4 @@
+# Pair and interval edits re-check and write under TradingEngine._lock. Status is not part of that write.
 """
 All API routes — every endpoint the UI consumes, backed by real engines.
 Nothing here returns fabricated data: when a source is unavailable the
@@ -29,11 +30,17 @@ from app.quant.lead_lag import cross_impact
 from app.quant.regime import classify_regime
 from app.quant.sentiment import sentiment_from_market_data
 from app.agents.rules import validate_program
+from app.data.routing import KRAKEN_INTERVALS
 from app.strategies.registry import REGISTRY, describe_strategy_code, get_strategy
 
 router = APIRouter()
 
 PAPER_BALANCE_DEFAULT = 10000.0
+# Editor source is text, not an executable blob. 64 KiB is enough for a strategy
+# listing and rejects the multi-megabyte bodies that previously returned 200.
+MAX_STRATEGY_CODE_CHARS = 65536
+_ASSET_PAIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_STRATEGY_TYPE_KEYS = ("strategyType", "strategy_type", "strategy")
 
 
 # -------------------------------------------------------------------- utils
@@ -1279,7 +1286,11 @@ def _instance_to_strategy_view(i: Dict[str, Any]) -> Dict[str, Any]:
         code = program_to_python(program)
     else:
         description = i.get("description") or get_strategy(i["strategy_type"]).description
-        code = describe_strategy_code(i["strategy_type"], i.get("params", {}))
+        stored_code = i.get("code")
+        if isinstance(stored_code, str) and stored_code != "":
+            code = stored_code
+        else:
+            code = describe_strategy_code(i["strategy_type"], i.get("params", {}))
     return {
         "id": i["id"],
         "name": i["name"],
@@ -1304,23 +1315,168 @@ def _instance_to_strategy_view(i: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _require_object(body: Any) -> Dict[str, Any]:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="request body must be a JSON object")
+    return body
+
+
+def _optional_str(body: Dict[str, Any], key: str) -> Optional[str]:
+    """Missing or JSON null → None. A present non-string is HTTP 422."""
+    if key not in body or body[key] is None:
+        return None
+    value = body[key]
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail=f"{key} must be a string")
+    return value
+
+
+def _sent_str(body: Dict[str, Any], key: str) -> Optional[str]:
+    """None when the key was omitted. A present value must be a string."""
+    if key not in body:
+        return None
+    value = body[key]
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail=f"{key} must be a string")
+    return value
+
+
+def _bounded_code(code: Optional[str]) -> Optional[str]:
+    """None means the field was omitted. An empty string is rejected, not stored as the template."""
+    if code is None:
+        return None
+    if code == "":
+        raise HTTPException(
+            status_code=422,
+            detail="code must be a non-empty string. Omit code to keep the registry template.",
+        )
+    if len(code) > MAX_STRATEGY_CODE_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"code is {len(code)} characters; the maximum is {MAX_STRATEGY_CODE_CHARS}.",
+        )
+    return code
+
+
+def _explicit_strategy_type(body: Dict[str, Any]) -> Optional[str]:
+    for key in _STRATEGY_TYPE_KEYS:
+        if key not in body or body[key] in (None, ""):
+            continue
+        value = body[key]
+        if not isinstance(value, str):
+            raise HTTPException(status_code=422, detail=f"{key} must be a string")
+        return value
+    return None
+
+
+def _parse_asset_pair(value: Any) -> str:
+    if not isinstance(value, str) or _ASSET_PAIR_RE.match(value) is None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"invalid assetPair {value!r}. Expected BASE/QUOTE using letters, digits, '.', '_' or '-'.",
+        )
+    return value
+
+
+def _parse_interval_min(value: Any) -> int:
+    if isinstance(value, bool):
+        raise HTTPException(status_code=422, detail="interval must be a Kraken OHLC minute value")
+    parsed: Optional[int] = None
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, float) and value.is_integer():
+        parsed = int(value)
+    elif isinstance(value, str) and value.isdigit():
+        parsed = int(value)
+    if parsed is None or parsed not in KRAKEN_INTERVALS:
+        known = ", ".join(str(item) for item in sorted(KRAKEN_INTERVALS))
+        raise HTTPException(
+            status_code=422,
+            detail=f"invalid interval {value!r}. Kraken OHLC minutes: {known}.",
+        )
+    return parsed
+
+
+def _binding_block_reason(app: AppState, row: Dict[str, Any], sid: str) -> Optional[str]:
+    """Why assetPair or interval must not change. Caller holds app.engine._lock."""
+    blocked: List[str] = []
+    if row.get("status") == "active":
+        blocked.append("active")
+    rt = app.engine.instances.get(sid)
+    if rt is not None and rt.loop_started:
+        blocked.append("running")
+    if rt is not None and rt.position:
+        blocked.append("open position")
+    if not blocked:
+        return None
+    return "stop the instance before changing assetPair or interval (" + ", ".join(blocked) + ")"
+
+
+def _persist_strategy_text(app: AppState, instance_id: str, code: Optional[str], description: Optional[str]) -> Dict[str, Any]:
+    """Write source text after start without replacing the row.
+
+    start_instance has already inserted the instance and may have started its
+    loop. A full upsert here would put the caller's stale status back over a
+    pause that landed in between. update_instance_columns never writes status.
+    """
+    changes: Dict[str, Any] = {}
+    if code is not None:
+        changes["code"] = code
+    if description is not None:
+        changes["description"] = description
+    with app.engine._lock:
+        if app.lake.get_instance(instance_id) is None:
+            raise HTTPException(status_code=500, detail="instance was not persisted")
+        app.lake.update_instance_columns(instance_id, changes)
+        rt = app.engine.instances.get(instance_id)
+        if rt is not None:
+            if "code" in changes:
+                rt.spec["code"] = changes["code"]
+            if "description" in changes:
+                rt.spec["description"] = changes["description"]
+        stored = app.lake.get_instance(instance_id)
+    if stored is None:
+        raise HTTPException(status_code=500, detail="instance was not persisted")
+    return stored
+
+
 @router.post("/api/strategies")
 async def strategies_create(request: Request):
     app = _app(request)
-    body = await request.json()
-    strategy_type = body.get("strategyType") or body.get("strategy_type") or body.get("strategy") or "EMA_TREND_RSI"
+    body = _require_object(await request.json())
+    code = _bounded_code(_optional_str(body, "code"))
+    description = _optional_str(body, "description")
+    strategy_type = _explicit_strategy_type(body)
+    if strategy_type is None:
+        if code:
+            known = ", ".join(sorted(REGISTRY))
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "strategyType is required when code is set. "
+                    "Custom code is not stored as EMA_TREND_RSI. "
+                    f"Send one of: {known}."
+                ),
+            )
+        strategy_type = "EMA_TREND_RSI"
     if strategy_type not in REGISTRY:
         raise HTTPException(status_code=422, detail=f"unknown strategyType '{strategy_type}'. Known: {sorted(REGISTRY)}")
-    symbol = body.get("assetPair") or body.get("pair") or "BTC/USD"
+    symbol = _parse_asset_pair(body.get("assetPair") or body.get("pair") or "BTC/USD")
+    interval_raw = body.get("interval")
+    if interval_raw in (None, ""):
+        interval_min = int(app.settings.default_interval)
+    else:
+        interval_min = _parse_interval_min(interval_raw)
     row = app.engine.start_instance(
         strategy_type=strategy_type,
         name=body.get("name") or f"{strategy_type} on {symbol}",
         symbol=symbol,
-        interval_min=int(body.get("interval") or app.settings.default_interval),
+        interval_min=interval_min,
         params=body.get("parameters") or body.get("params") or {},
         mode="paper" if body.get("executionMode") in (None, "paper") else "paper",  # UI creation always starts paper
     )
-    return _instance_to_strategy_view(row)
+    stored = _persist_strategy_text(app, row["id"], code, description)
+    return _instance_to_strategy_view(stored)
 
 
 # ---------------------------------------------------------------- agent twins
@@ -1534,32 +1690,72 @@ def agents_archive(request: Request, agent_id: str):
 @router.put("/api/strategies/{sid}")
 async def strategies_update(request: Request, sid: str):
     app = _app(request)
-    row = app.lake.get_instance(sid)
-    if not row:
-        raise HTTPException(status_code=404, detail="instance not found")
-    body = await request.json()
-    if body.get("name"):
-        row["name"] = body["name"]
-    params = body.get("parameters") or body.get("params")
-    if params:
-        row["params"] = params
-    if body.get("executionMode") in ("paper", "live") and body["executionMode"] != row.get("mode"):
-        # Queue switch only while the worker is NOT running (mode is load-bearing
-        # for sizing/fees/live routing — hot-switching would corrupt PnL).
-        if row.get("status") == "active":
-            raise HTTPException(status_code=409, detail="stop the instance before switching execution queues (paper<->live)")
-        row["mode"] = body["executionMode"]
-    app.lake.upsert_instance(row)
-    # refresh the live runtime's params so a running worker picks them up
+    # Parse before the lock. The lock must not be held across this await.
+    body = _require_object(await request.json())
+    requested_name = body.get("name") or None
+    requested_params = body.get("parameters") or body.get("params")
+    requested_mode = body.get("executionMode") if body.get("executionMode") in ("paper", "live") else None
+    requested_code = _bounded_code(_sent_str(body, "code")) if "code" in body else None
+    requested_description = _sent_str(body, "description") if "description" in body else None
+    requested_symbol: Optional[str] = None
+    if "assetPair" in body or "pair" in body:
+        raw_pair = body["assetPair"] if "assetPair" in body else body.get("pair")
+        requested_symbol = _parse_asset_pair(raw_pair)
+    requested_interval: Optional[int] = None
+    if "interval" in body:
+        requested_interval = _parse_interval_min(body["interval"])
     with app.engine._lock:
+        fresh = app.lake.get_instance(sid)
+        if not fresh:
+            raise HTTPException(status_code=404, detail="instance not found")
+        symbol_changed = requested_symbol is not None and requested_symbol != fresh["symbol"]
+        interval_changed = requested_interval is not None and requested_interval != int(fresh["interval_min"])
+        if symbol_changed or interval_changed:
+            blocked = _binding_block_reason(app, fresh, sid)
+            if blocked:
+                raise HTTPException(status_code=409, detail=blocked)
+        changes: Dict[str, Any] = {}
+        if requested_name is not None:
+            changes["name"] = requested_name
+        if requested_params:
+            changes["params"] = requested_params
+        if requested_mode is not None and requested_mode != fresh.get("mode"):
+            # Queue switch only while the worker is NOT running (mode is load-bearing
+            # for sizing/fees/live routing — hot-switching would corrupt PnL).
+            if fresh.get("status") == "active":
+                raise HTTPException(status_code=409, detail="stop the instance before switching execution queues (paper<->live)")
+            changes["mode"] = requested_mode
+        if "code" in body:
+            changes["code"] = requested_code
+        if "description" in body:
+            changes["description"] = requested_description
+        if symbol_changed and requested_symbol is not None:
+            changes["symbol"] = requested_symbol
+        if interval_changed and requested_interval is not None:
+            changes["interval_min"] = requested_interval
+        app.lake.update_instance_columns(sid, changes)
         rt = app.engine.instances.get(sid)
-        if rt and params:
+        if rt and requested_params:
             try:
-                rt.params = rt.strategy.clamp_genes(dict(params))
+                rt.params = rt.strategy.clamp_genes(dict(requested_params))
                 rt.spec["params"] = rt.params
             except Exception:
                 pass
-    return _instance_to_strategy_view(row)
+        if rt:
+            if symbol_changed and requested_symbol is not None:
+                rt.spec["symbol"] = requested_symbol
+            if interval_changed and requested_interval is not None:
+                rt.spec["interval_min"] = requested_interval
+            if "description" in body:
+                rt.spec["description"] = requested_description
+            if "code" in body:
+                rt.spec["code"] = requested_code
+            if requested_name is not None:
+                rt.spec["name"] = requested_name
+        stored = app.lake.get_instance(sid)
+    if stored is None:
+        raise HTTPException(status_code=500, detail="instance disappeared after update")
+    return _instance_to_strategy_view(stored)
 
 
 @router.delete("/api/strategies/{sid}")
@@ -1591,14 +1787,16 @@ def strategies_archive(request: Request, sid: str):
 @router.post("/api/strategies/{sid}/restore")
 def strategies_restore(request: Request, sid: str):
     app = _app(request)
-    row = app.lake.get_instance(sid)
-    if not row:
-        raise HTTPException(status_code=404, detail="instance not found")
-    result = app.engine.toggle_instance(sid)
+    with app.engine._lock:
+        row = app.lake.get_instance(sid)
+        if not row:
+            raise HTTPException(status_code=404, detail="instance not found")
+        result = app.engine.toggle_instance(sid)
+        stored = app.lake.get_instance(sid) or row
     return {
         "success": True,
         "result": result,
-        "strategy": _instance_to_strategy_view(app.lake.get_instance(sid) or row),
+        "strategy": _instance_to_strategy_view(stored),
     }
 
 
@@ -2605,10 +2803,11 @@ def workers_spawn_logic(request: Request, bot_id: str):
 @router.post("/api/quant/workers/{bot_id}/toggle")
 def workers_toggle(request: Request, bot_id: str):
     app = _app(request)
-    row = app.engine.toggle_instance(bot_id)
-    if not row:
-        raise HTTPException(status_code=404, detail=f"instance '{bot_id}' not found")
-    bot = next((w for w in app.engine.worker_view() if w["id"] == bot_id), _instance_to_strategy_view(row))
+    with app.engine._lock:
+        row = app.engine.toggle_instance(bot_id)
+        if not row:
+            raise HTTPException(status_code=404, detail=f"instance '{bot_id}' not found")
+        bot = next((w for w in app.engine.worker_view() if w["id"] == bot_id), _instance_to_strategy_view(row))
     return {"success": True, "bot": bot, "message": f"status -> {row['status']}"}
 
 
@@ -2978,7 +3177,8 @@ async def run_control(request: Request):
             if row.get("mode") == "live":
                 kind = "futures" if str(row.get("market_type", "")).upper() == "PERP" else "spot"
                 _require_live_execution(request, kind)
-            return {"success": True, "result": app.engine.resume_instance(row["id"])}
+            with app.engine._lock:
+                return {"success": True, "result": app.engine.resume_instance(row["id"])}
         raise HTTPException(status_code=422, detail="provide an instance id to start")
     if action in ("stop", "pause"):
         if instance_id:
