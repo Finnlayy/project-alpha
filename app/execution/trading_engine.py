@@ -348,7 +348,9 @@ class TradingEngine:
                 self.lake.upsert_candles(symbol, iv, rows[-400:])
                 if rows:
                     return rows[-400:]
-        except KrakenError as e:
+        except (KrakenError, ConnectionError) as e:
+            # ConnectionError is a down socket that never became a KrakenError.
+            # Same recovery as a wrapped network failure: keep the lake cache.
             rt.last_error = f"ohlc: {str(e)[:160]}"
         # 2) fallback: cached lake candles (clearly marked stale by UI via last_mark age)
         cached = self.lake.fetch_candles(symbol, iv, limit=400)
@@ -393,7 +395,6 @@ class TradingEngine:
             self._emit_blocked(rt, f"waiting for data ({len(candles)} bars, needs {max(60, rt.strategy.min_bars)})")
             return
         rt.waiting = False
-        rt._blocked_reason = None
 
         mark = self._mark(rt, candles)
         if not mark:
@@ -427,6 +428,12 @@ class TradingEngine:
             elif abs(target) >= 0.05 and (target > 0) != is_long:
                 self._close_position(rt, "SIGNAL_REVERSAL", force=True)
                 self._open_position(rt, target, decision, mark, candles)
+
+        # A fill, or a bar with nothing to enter, ends the idle state so the
+        # next distinct rejection is announced again. A repeated rejection
+        # leaves _blocked_reason set and _emit_blocked stays quiet.
+        if rt.position is not None or abs(target) < 0.05:
+            rt._blocked_reason = None
 
     def _emit_blocked(self, rt: InstanceRuntime, reason: str) -> None:
         """Say why a worker is idle — once per distinct reason, not every tick."""
@@ -497,11 +504,14 @@ class TradingEngine:
             risk_fraction_per_trade=abs(target),
         )
         if not sizing.is_safe:
-            rt.last_error = f"sizing rejected: {sizing.rejection_reason}"
-            self.bus.emit("warn", "LeverageEngine", f"{iid}: {sizing.rejection_reason}", iid)
+            reason = sizing.rejection_reason or "sizing rejected"
+            rt.last_error = f"sizing rejected: {reason}"
+            self.bus.emit("warn", "LeverageEngine", f"{iid}: {reason}", iid)
+            self._emit_blocked(rt, f"signal rejected ({reason})")
             return
         if sizing.quantity_contracts <= 0:
             rt.last_error = "sizing produced zero quantity"
+            self._emit_blocked(rt, "signal rejected (sizing produced zero quantity)")
             return
 
         slip = 2.0 / 10_000.0

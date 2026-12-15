@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.api.state import _looks_synthetic
+from tests.test_paper_execution import _series
 
 
 @pytest.fixture()
@@ -82,6 +83,11 @@ def test_disconnect_spam_is_rate_limited():
 # ------------------------------------------------------------- idle reasons
 def test_starved_worker_emits_one_reason_not_a_flood(api):
     client, state = api
+
+    def _ohlc_down(*_a, **_k):
+        raise ConnectionError("Kraken OHLC unreachable")
+
+    state.engine.spot.ohlc = _ohlc_down
     client.post("/api/strategies", json={
         "strategyType": "EMA_TREND_RSI", "name": "starved",
         "assetPair": "BTC/USD", "interval": 60,
@@ -97,3 +103,36 @@ def test_starved_worker_emits_one_reason_not_a_flood(api):
     assert msgs, "a starved worker must emit why it is idle"
     assert len(msgs) == 1, f"reason must be emitted once per change, got {len(msgs)}: {msgs}"
     assert "waiting for data" in msgs[0]
+
+
+def test_spot_short_sizing_rejection_emits_one_idle_reason(api):
+    """A spot short the sizer refuses is one Scheduler idle line, not one per tick.
+
+    Bars are the same seeded series test_paper_execution already replays
+    (seed 7, negative drift). EMA_TREND_RSI's last bar on that series is a
+    short. OHLC is down, so the engine reads those lake bars and does not
+    replace them with a live download.
+    """
+    client, state = api
+
+    def _ohlc_down(*_a, **_k):
+        raise ConnectionError("Kraken OHLC unreachable")
+
+    state.engine.spot.ohlc = _ohlc_down
+    state.lake.upsert_candles("BTC/USD", 60, _series(n=340, drift=-0.0006, seed=7))
+    client.post("/api/strategies", json={
+        "strategyType": "EMA_TREND_RSI", "name": "spot-short",
+        "assetPair": "BTC/USD", "interval": 60,
+    })
+    sid = [a["id"] for a in client.get("/api/strategies").json() if a["name"] == "spot-short"][0]
+    rt = state.engine.instances[sid]
+    state.engine.bus.flush()
+
+    for _ in range(5):
+        state.engine._tick(rt)
+
+    assert rt.position is None
+    msgs = [e["message"] for e in state.engine.bus.buffer() if e["module"] == "Scheduler"]
+    assert len(msgs) == 1, msgs
+    assert "idle: signal rejected (" in msgs[0]
+    assert "Short-Positionen im Spot-Modus nicht zulässig." in msgs[0]
