@@ -1413,20 +1413,31 @@ def _binding_block_reason(app: AppState, row: Dict[str, Any], sid: str) -> Optio
 
 
 def _persist_strategy_text(app: AppState, instance_id: str, code: Optional[str], description: Optional[str]) -> Dict[str, Any]:
-    stored = app.lake.get_instance(instance_id)
+    """Write source text after start without replacing the row.
+
+    start_instance has already inserted the instance and may have started its
+    loop. A full upsert here would put the caller's stale status back over a
+    pause that landed in between. update_instance_columns never writes status.
+    """
+    changes: Dict[str, Any] = {}
+    if code is not None:
+        changes["code"] = code
+    if description is not None:
+        changes["description"] = description
+    with app.engine._lock:
+        if app.lake.get_instance(instance_id) is None:
+            raise HTTPException(status_code=500, detail="instance was not persisted")
+        app.lake.update_instance_columns(instance_id, changes)
+        rt = app.engine.instances.get(instance_id)
+        if rt is not None:
+            if "code" in changes:
+                rt.spec["code"] = changes["code"]
+            if "description" in changes:
+                rt.spec["description"] = changes["description"]
+        stored = app.lake.get_instance(instance_id)
     if stored is None:
         raise HTTPException(status_code=500, detail="instance was not persisted")
-    if code is None and description is None:
-        return stored
-    if code is not None:
-        stored["code"] = code
-    if description is not None:
-        stored["description"] = description
-    app.lake.upsert_instance(stored)
-    reread = app.lake.get_instance(instance_id)
-    if reread is None:
-        raise HTTPException(status_code=500, detail="instance was not persisted")
-    return reread
+    return stored
 
 
 @router.post("/api/strategies")
@@ -1681,7 +1692,7 @@ async def strategies_update(request: Request, sid: str):
     app = _app(request)
     # Parse before the lock. The lock must not be held across this await.
     body = _require_object(await request.json())
-    requested_name = body["name"] if isinstance(body.get("name"), str) and body.get("name") else None
+    requested_name = body.get("name") or None
     requested_params = body.get("parameters") or body.get("params")
     requested_mode = body.get("executionMode") if body.get("executionMode") in ("paper", "live") else None
     requested_code = _bounded_code(_sent_str(body, "code")) if "code" in body else None
@@ -1703,18 +1714,6 @@ async def strategies_update(request: Request, sid: str):
             blocked = _binding_block_reason(app, fresh, sid)
             if blocked:
                 raise HTTPException(status_code=409, detail=blocked)
-            commit = app.engine._before_binding_commit
-            if commit is not None:
-                commit()
-                fresh = app.lake.get_instance(sid)
-                if not fresh:
-                    raise HTTPException(status_code=404, detail="instance not found")
-                symbol_changed = requested_symbol is not None and requested_symbol != fresh["symbol"]
-                interval_changed = requested_interval is not None and requested_interval != int(fresh["interval_min"])
-                if symbol_changed or interval_changed:
-                    blocked = _binding_block_reason(app, fresh, sid)
-                    if blocked:
-                        raise HTTPException(status_code=409, detail=blocked)
         changes: Dict[str, Any] = {}
         if requested_name is not None:
             changes["name"] = requested_name

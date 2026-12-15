@@ -25,7 +25,7 @@ import logging
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from app.config import Settings
 from app.execution.AutopsyProcessor import build_full_trade_autopsy, classify_autopsy_zone
@@ -103,7 +103,6 @@ class TradingEngine:
         self.instances: Dict[str, InstanceRuntime] = {}
         # RLock: routes and these methods nest, and no holder awaits while it is held.
         self._lock = threading.RLock()
-        self._before_binding_commit: Optional[Callable[[], None]] = None
         self._ws_service = None  # injected by the app if available
 
     # ------------------------------------------------------------- ws inject

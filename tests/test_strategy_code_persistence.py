@@ -19,12 +19,9 @@ from app.execution.trading_engine import TradingEngine
 from app.storage.lake import SCHEMA, DataLake
 from app.strategies.registry import describe_strategy_code
 
-# Saved before the API fixture replaces it with a no-op.
+# Production _start_loop, captured before this file's fixture replaces it.
+# The fixture stub matches tests/test_strategy_lifecycle.py:26 on 4af83b2.
 _REAL_START_LOOP = TradingEngine._start_loop
-
-
-def _idle_loop(self, rt) -> None:
-    rt._stop.wait(30.0)
 
 CUSTOM_CODE = (
     "// user-owned source — not the registry template\n"
@@ -41,6 +38,7 @@ def _prepare(tmp_path, monkeypatch):
     monkeypatch.setenv("ALPHA_DB_PATH", str(tmp_path / "lake.duckdb"))
     from app.execution.trading_engine import TradingEngine
 
+    # Same stub as tests/test_strategy_lifecycle.py:26 on 4af83b2.
     monkeypatch.setattr(TradingEngine, "_start_loop", lambda self, rt: None)
     from app.main import app as fastapi_app
 
@@ -279,7 +277,10 @@ def test_open_position_and_running_worker_block_pair_change(api, monkeypatch):
 
     engine._close_position(runtime, "TEST_FLAT", force=True)
     assert runtime.position is None
-    monkeypatch.setattr(TradingEngine, "_loop", _idle_loop)
+    # Base seam, 4af83b2 app/execution/trading_engine.py:330: candle_override
+    # is the only substitute for live OHLC. Fewer than min_bars bars make the
+    # real loop wait instead of trading. The loop itself is production _start_loop.
+    runtime.candle_override = [{"time": 1, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}]
     monkeypatch.setattr(TradingEngine, "_start_loop", _REAL_START_LOOP)
     resumed = client.post("/api/run", json={"action": "resume", "id": sid})
     assert resumed.status_code == 200, resumed.text
@@ -295,11 +296,12 @@ def test_open_position_and_running_worker_block_pair_change(api, monkeypatch):
 
 
 def test_resume_racing_a_pair_change_cannot_roll_status_back(api, monkeypatch):
-    """PUT holds TradingEngine._lock across the re-check and the column write.
+    """Resume blocks on TradingEngine._lock until the column UPDATE finishes.
 
-    The barrier releases a resume that is blocked on that same lock. Resume
-    therefore runs only after the pair write. The loop starts on the committed
-    pair, and status stays active instead of being replaced by the paused snapshot.
+    The barrier is inside the test's wrapper of DataLake.update_instance_columns,
+    which PUT calls while it already holds that lock. Resume therefore cannot
+    start the loop until the pair is committed, and the UPDATE does not include
+    status, so the paused snapshot cannot be written back.
     """
     client, _ = api
     created = client.post("/api/strategies", json={
@@ -311,22 +313,28 @@ def test_resume_racing_a_pair_change_cannot_roll_status_back(api, monkeypatch):
     sid = created.json()["id"]
     _pause(client, sid)
     engine = client.app.state.alpha.engine
-    monkeypatch.setattr(TradingEngine, "_loop", _idle_loop)
+    runtime = engine.instances[sid]
+    # Base seam, 4af83b2 app/execution/trading_engine.py:330.
+    runtime.candle_override = [{"time": 1, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}]
     monkeypatch.setattr(TradingEngine, "_start_loop", _REAL_START_LOOP)
     barrier = threading.Barrier(2)
     seen: Dict[str, Any] = {}
+    original = DataLake.update_instance_columns
 
-    def _commit_hook() -> None:
-        runtime = engine.instances[sid]
-        seen["loop_started_during_write"] = runtime.loop_started
-        seen["status_during_write"] = engine.lake.get_instance(sid)["status"]
-        barrier.wait(timeout=5)
+    def _wrapped_update(self, instance_id: str, changes: Dict[str, Any]) -> None:
+        if instance_id == sid and changes.get("symbol") == "SOL/USD":
+            current = self.get_instance(sid)
+            seen["loop_started_during_write"] = engine.instances[sid].loop_started
+            seen["status_during_write"] = None if current is None else current["status"]
+            seen["wrote_status"] = "status" in changes
+            barrier.wait(timeout=5)
+        original(self, instance_id, changes)
 
     def _resume() -> None:
         barrier.wait(timeout=5)
         engine.resume_instance(sid)
 
-    engine._before_binding_commit = _commit_hook
+    monkeypatch.setattr(DataLake, "update_instance_columns", _wrapped_update)
     worker = threading.Thread(target=_resume)
     worker.start()
     try:
@@ -338,18 +346,76 @@ def test_resume_racing_a_pair_change_cannot_roll_status_back(api, monkeypatch):
         runtime = engine.instances[sid]
         assert seen["loop_started_during_write"] is False
         assert seen["status_during_write"] == "paused"
+        assert seen["wrote_status"] is False
         assert stored is not None
         assert stored["symbol"] == "SOL/USD"
         assert stored["status"] == "active"
         assert runtime.loop_started is True
-        assert runtime.spec["symbol"] == "SOL/USD"
         assert runtime.spec["symbol"] == stored["symbol"]
     finally:
-        engine._before_binding_commit = None
         runtime = engine.instances.get(sid)
         if runtime is not None:
             engine._stop_loop(runtime)
         worker.join(timeout=5)
+
+
+def test_create_racing_a_pause_keeps_status_aligned(api, monkeypatch):
+    """Pause waits on the create lock, then the column write leaves status alone.
+
+    The barrier is inside the test wrapper of DataLake.update_instance_columns.
+    Create holds TradingEngine._lock across that call, so pause cannot change
+    status until the text columns are written. Pause then sets paused. A full-row
+    upsert of the create snapshot would put status back to active while the
+    base _start_loop stub (tests/test_strategy_lifecycle.py:26) left the loop stopped.
+    """
+    client, _ = api
+    engine = client.app.state.alpha.engine
+    barrier = threading.Barrier(2)
+    original_update = DataLake.update_instance_columns
+    created_id: Dict[str, str] = {}
+    paused_row: Dict[str, Any] = {}
+
+    def _wrapped_update(self, instance_id: str, changes: Dict[str, Any]) -> None:
+        if changes.get("code") == CUSTOM_CODE:
+            assert "status" not in changes
+            created_id["id"] = instance_id
+            barrier.wait(timeout=5)
+        original_update(self, instance_id, changes)
+
+    def _pause_when_released() -> None:
+        barrier.wait(timeout=5)
+        row = engine.pause_instance(created_id["id"])
+        if row is not None:
+            paused_row.update(row)
+
+    monkeypatch.setattr(DataLake, "update_instance_columns", _wrapped_update)
+    worker = threading.Thread(target=_pause_when_released)
+    worker.start()
+    try:
+        created = client.post("/api/strategies", json={
+            "strategyType": "EMA_TREND_RSI",
+            "name": "create race",
+            "assetPair": "BTC/USD",
+            "interval": 60,
+            "code": CUSTOM_CODE,
+            "description": DESCRIPTION,
+        })
+        assert created.status_code == 200, created.text
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        sid = created.json()["id"]
+        stored = engine.lake.get_instance(sid)
+        runtime = engine.instances[sid]
+        assert stored is not None
+        assert stored["code"] == CUSTOM_CODE
+        assert stored["status"] == "paused"
+        assert paused_row["status"] == stored["status"]
+        assert runtime.loop_started is False
+    finally:
+        DataLake.update_instance_columns = original_update  # type: ignore[method-assign]
+        if worker.is_alive():
+            barrier.abort()
+            worker.join(timeout=5)
 
 
 def test_empty_code_is_422_and_oversized_code_is_413(api):
