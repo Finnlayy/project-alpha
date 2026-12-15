@@ -357,14 +357,29 @@ class TradingEngine:
         return []
 
     def _mark(self, rt: InstanceRuntime, candles: List[Dict[str, Any]]) -> Optional[float]:
-        # live WS mark first
-        if self._ws_service:
-            m = self._ws_service.get_mark_price(rt.spec["symbol"])
-            if m:
-                return m
-        if candles:
-            return candles[-1]["close"]
-        return None
+        """Price the fill and the stop/target are judged against.
+
+        Live mode keeps the websocket tick, then the last bar. Paper mode uses
+        that tick only while the bar the strategy just scored is still the
+        current interval. Stop and take-profit are computed from that bar's
+        close; filling a historical or fixture bar at today's tick puts the
+        target on the wrong side of the entry.
+        """
+        ws_mark = self._ws_service.get_mark_price(rt.spec["symbol"]) if self._ws_service else None
+        close = float(candles[-1]["close"]) if candles else None
+        if rt.spec.get("mode") == "live":
+            return ws_mark or close
+        if close is None:
+            return ws_mark
+        if not ws_mark:
+            return close
+        interval_s = max(60, int(rt.spec.get("interval_min") or 1) * 60)
+        bar_time = int(candles[-1].get("time") or 0)
+        # bar open-time is current if now is within this interval or the one
+        # that just closed (the last printed bar, before the next one exists)
+        if bar_time > 0 and (time.time() - bar_time) <= 2 * interval_s:
+            return ws_mark
+        return close
 
     def _tick(self, rt: InstanceRuntime) -> None:
         spec = rt.spec
