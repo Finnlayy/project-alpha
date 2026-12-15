@@ -1,4 +1,4 @@
-# Persists user strategy source on instances.code (NULL for rows that predate the column).
+# instances.code stores user source. update_instance_columns writes only the named fields and never status.
 """
 Real DuckDB-backed data lake.
 
@@ -292,6 +292,37 @@ class DataLake:
                     inst.get("code"),
                 ],
             )
+
+    # Columns a strategy edit may change. status is intentionally absent: a stale
+    # snapshot must not roll a resumed worker back to paused.
+    _INSTANCE_EDIT_COLUMNS = {
+        "name": "name",
+        "symbol": "symbol",
+        "interval_min": "interval_min",
+        "mode": "mode",
+        "description": "description",
+        "code": "code",
+        "params": "params_json",
+    }
+
+    def update_instance_columns(self, instance_id: str, changes: Dict[str, Any]) -> None:
+        """UPDATE only the columns in `changes`. Unknown keys raise."""
+        if not changes:
+            return
+        assignments: List[str] = []
+        values: List[Any] = []
+        for key, value in changes.items():
+            column = self._INSTANCE_EDIT_COLUMNS.get(key)
+            if column is None:
+                raise ValueError(f"refusing to write instances column for {key!r}")
+            if key == "params":
+                value = json.dumps(value)
+            assignments.append(f"{column}=?")
+            values.append(value)
+        values.append(instance_id)
+        sql = "UPDATE instances SET " + ", ".join(assignments) + " WHERE id=?"
+        with self._lock:
+            self._conn.execute(sql, values)
 
     # ------------------------------------------------------------ order tickets
     def add_order_ticket(self, ticket_id: str, instance_id: str, mode: str,

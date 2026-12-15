@@ -1,3 +1,4 @@
+# TradingEngine._lock (RLock) is held across instance start, resume, and loop start.
 """
 Live trading engine — the real loop.
 
@@ -24,7 +25,7 @@ import logging
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from app.config import Settings
 from app.execution.AutopsyProcessor import build_full_trade_autopsy, classify_autopsy_zone
@@ -100,7 +101,9 @@ class TradingEngine:
         self.m8 = M8StateEngine(redis_client=None)
         self.pair_specs = KrakenPairSpecs(self.spot)
         self.instances: Dict[str, InstanceRuntime] = {}
+        # RLock: routes and these methods nest, and no holder awaits while it is held.
         self._lock = threading.RLock()
+        self._before_binding_commit: Optional[Callable[[], None]] = None
         self._ws_service = None  # injected by the app if available
 
     # ------------------------------------------------------------- ws inject
@@ -177,6 +180,23 @@ class TradingEngine:
             mode = "paper"
         if mode == "live" and not (self.settings.spot.configured or self.settings.futures.configured):
             raise KrakenError("live mode requires Kraken credentials")
+        with self._lock:
+            return self._start_instance_locked(
+                strategy_type, name, symbol, interval_min, params, mode, genome_source, initial_balance, program,
+            )
+
+    def _start_instance_locked(
+        self,
+        strategy_type: str,
+        name: str,
+        symbol: str,
+        interval_min: int,
+        params: Dict[str, Any],
+        mode: str,
+        genome_source: str,
+        initial_balance: Optional[float],
+        program: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
         inst_id = f"{strategy_type[:4].upper()}-{symbol.replace('/', '')}-{int(time.time() * 1000) % 10**10}".lower()
         row = {
             "id": inst_id,
@@ -214,6 +234,10 @@ class TradingEngine:
         return self.lake.get_instance(instance_id)
 
     def toggle_instance(self, instance_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return self._toggle_instance_locked(instance_id)
+
+    def _toggle_instance_locked(self, instance_id: str) -> Optional[Dict[str, Any]]:
         row = self.lake.get_instance(instance_id)
         if not row:
             return None
@@ -240,6 +264,10 @@ class TradingEngine:
 
     def resume_instance(self, instance_id: str) -> Optional[Dict[str, Any]]:
         """Idempotent resume: starting an already-active instance is a no-op."""
+        with self._lock:
+            return self._resume_instance_locked(instance_id)
+
+    def _resume_instance_locked(self, instance_id: str) -> Optional[Dict[str, Any]]:
         row = self.lake.get_instance(instance_id)
         if not row:
             return None
@@ -290,12 +318,13 @@ class TradingEngine:
         return {"ok": True, "stoppedInstances": stopped, "liveErrors": live_errors}
 
     def _start_loop(self, rt: InstanceRuntime) -> None:
-        if rt.loop_started:
-            return
-        rt.loop_started = True
-        rt._stop.clear()
-        rt._thread = threading.Thread(target=self._loop, args=(rt,), name=f"inst-{rt.spec['id']}", daemon=True)
-        rt._thread.start()
+        with self._lock:
+            if rt.loop_started:
+                return
+            rt.loop_started = True
+            rt._stop.clear()
+            rt._thread = threading.Thread(target=self._loop, args=(rt,), name=f"inst-{rt.spec['id']}", daemon=True)
+            rt._thread.start()
 
     def _stop_loop(self, rt: InstanceRuntime) -> None:
         rt._stop.set()

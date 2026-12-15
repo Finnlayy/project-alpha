@@ -1,4 +1,4 @@
-# Strategy source is capped at 65536 characters. Pair and interval changes wait until the worker is idle and flat.
+# Pair and interval writes share TradingEngine._lock with start, resume, restore, and bot toggle.
 """User strategy source is stored on the instance and returned as written.
 
 Custom code without a strategyType is rejected. The registry has no custom-code
@@ -7,6 +7,7 @@ EMA_TREND_RSI.
 """
 from __future__ import annotations
 
+import threading
 from typing import Any, Dict
 
 import duckdb
@@ -14,8 +15,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.api.routes import MAX_STRATEGY_CODE_CHARS
+from app.execution.trading_engine import TradingEngine
 from app.storage.lake import SCHEMA, DataLake
 from app.strategies.registry import describe_strategy_code
+
+# Saved before the API fixture replaces it with a no-op.
+_REAL_START_LOOP = TradingEngine._start_loop
+
+
+def _idle_loop(self, rt) -> None:
+    rt._stop.wait(30.0)
 
 CUSTOM_CODE = (
     "// user-owned source — not the registry template\n"
@@ -241,7 +250,8 @@ def test_code_and_description_edit_while_active_pair_and_interval_are_409(api):
     assert _listed(client, sid)["interval"] == 60
 
 
-def test_open_position_and_running_worker_block_pair_change(api):
+def test_open_position_and_running_worker_block_pair_change(api, monkeypatch):
+    """Position comes from _open_position. The running loop comes from resume."""
     client, _ = api
     created = client.post("/api/strategies", json={
         "strategyType": "DONCHIAN_BREAKOUT",
@@ -251,33 +261,95 @@ def test_open_position_and_running_worker_block_pair_change(api):
     })
     sid = created.json()["id"]
     _pause(client, sid)
-    state = client.app.state.alpha
-    runtime = state.engine.instances[sid]
-    runtime.position = {"side": "long", "id": "still-open"}
-    runtime.loop_started = False
+    engine = client.app.state.alpha.engine
+    runtime = engine.instances[sid]
+    mark = 100.0
+    engine._open_position(
+        runtime,
+        0.02,
+        {"stop": mark * 0.9, "take_profit": mark * 1.2},
+        mark,
+        [],
+    )
+    assert runtime.position, runtime.last_error
     held = client.put(f"/api/strategies/{sid}", json={"assetPair": "ETH/USD"})
     assert held.status_code == 409, held.text
     assert "open position" in held.json()["detail"]
     assert _listed(client, sid)["assetPair"] == "BTC/USD"
 
-    runtime.position = None
-    runtime.loop_started = True
-    running = client.put(f"/api/strategies/{sid}", json={"interval": 15})
-    assert running.status_code == 409, running.text
-    assert "running" in running.json()["detail"]
-    assert _listed(client, sid)["interval"] == 60
+    engine._close_position(runtime, "TEST_FLAT", force=True)
+    assert runtime.position is None
+    monkeypatch.setattr(TradingEngine, "_loop", _idle_loop)
+    monkeypatch.setattr(TradingEngine, "_start_loop", _REAL_START_LOOP)
+    resumed = client.post("/api/run", json={"action": "resume", "id": sid})
+    assert resumed.status_code == 200, resumed.text
+    assert runtime.loop_started is True
+    try:
+        running = client.put(f"/api/strategies/{sid}", json={"interval": 15})
+        assert running.status_code == 409, running.text
+        assert "running" in running.json()["detail"]
+        assert _listed(client, sid)["interval"] == 60
+        assert runtime.spec["symbol"] == "BTC/USD"
+    finally:
+        engine._stop_loop(runtime)
 
-    runtime.loop_started = False
-    released = client.put(f"/api/strategies/{sid}", json={
-        "assetPair": "ETH/USD",
-        "interval": 15,
-        "code": CUSTOM_CODE,
-        "description": DESCRIPTION,
+
+def test_resume_racing_a_pair_change_cannot_roll_status_back(api, monkeypatch):
+    """PUT holds TradingEngine._lock across the re-check and the column write.
+
+    The barrier releases a resume that is blocked on that same lock. Resume
+    therefore runs only after the pair write. The loop starts on the committed
+    pair, and status stays active instead of being replaced by the paused snapshot.
+    """
+    client, _ = api
+    created = client.post("/api/strategies", json={
+        "strategyType": "EMA_TREND_RSI",
+        "name": "race",
+        "assetPair": "BTC/USD",
+        "interval": 60,
     })
-    assert released.status_code == 200, released.text
-    assert released.json()["assetPair"] == "ETH/USD"
-    assert released.json()["interval"] == 15
-    assert released.json()["code"] == CUSTOM_CODE
+    sid = created.json()["id"]
+    _pause(client, sid)
+    engine = client.app.state.alpha.engine
+    monkeypatch.setattr(TradingEngine, "_loop", _idle_loop)
+    monkeypatch.setattr(TradingEngine, "_start_loop", _REAL_START_LOOP)
+    barrier = threading.Barrier(2)
+    seen: Dict[str, Any] = {}
+
+    def _commit_hook() -> None:
+        runtime = engine.instances[sid]
+        seen["loop_started_during_write"] = runtime.loop_started
+        seen["status_during_write"] = engine.lake.get_instance(sid)["status"]
+        barrier.wait(timeout=5)
+
+    def _resume() -> None:
+        barrier.wait(timeout=5)
+        engine.resume_instance(sid)
+
+    engine._before_binding_commit = _commit_hook
+    worker = threading.Thread(target=_resume)
+    worker.start()
+    try:
+        updated = client.put(f"/api/strategies/{sid}", json={"assetPair": "SOL/USD"})
+        assert updated.status_code == 200, updated.text
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        stored = engine.lake.get_instance(sid)
+        runtime = engine.instances[sid]
+        assert seen["loop_started_during_write"] is False
+        assert seen["status_during_write"] == "paused"
+        assert stored is not None
+        assert stored["symbol"] == "SOL/USD"
+        assert stored["status"] == "active"
+        assert runtime.loop_started is True
+        assert runtime.spec["symbol"] == "SOL/USD"
+        assert runtime.spec["symbol"] == stored["symbol"]
+    finally:
+        engine._before_binding_commit = None
+        runtime = engine.instances.get(sid)
+        if runtime is not None:
+            engine._stop_loop(runtime)
+        worker.join(timeout=5)
 
 
 def test_empty_code_is_422_and_oversized_code_is_413(api):

@@ -1,4 +1,4 @@
-# Strategy source is stored with a 65536-character cap; pair and interval changes are rejected while the worker is active, running, or in a position.
+# Pair and interval edits re-check and write under TradingEngine._lock. Status is not part of that write.
 """
 All API routes — every endpoint the UI consumes, backed by real engines.
 Nothing here returns fabricated data: when a source is unavailable the
@@ -1398,16 +1398,15 @@ def _parse_interval_min(value: Any) -> int:
 
 
 def _binding_block_reason(app: AppState, row: Dict[str, Any], sid: str) -> Optional[str]:
-    """Why assetPair or interval must not change. None when the worker is idle and flat."""
+    """Why assetPair or interval must not change. Caller holds app.engine._lock."""
     blocked: List[str] = []
     if row.get("status") == "active":
         blocked.append("active")
-    with app.engine._lock:
-        rt = app.engine.instances.get(sid)
-        if rt is not None and rt.loop_started:
-            blocked.append("running")
-        if rt is not None and rt.position:
-            blocked.append("open position")
+    rt = app.engine.instances.get(sid)
+    if rt is not None and rt.loop_started:
+        blocked.append("running")
+    if rt is not None and rt.position:
+        blocked.append("open position")
     if not blocked:
         return None
     return "stop the instance before changing assetPair or interval (" + ", ".join(blocked) + ")"
@@ -1680,65 +1679,81 @@ def agents_archive(request: Request, agent_id: str):
 @router.put("/api/strategies/{sid}")
 async def strategies_update(request: Request, sid: str):
     app = _app(request)
-    row = app.lake.get_instance(sid)
-    if not row:
-        raise HTTPException(status_code=404, detail="instance not found")
+    # Parse before the lock. The lock must not be held across this await.
     body = _require_object(await request.json())
-    if body.get("name"):
-        row["name"] = body["name"]
-    params = body.get("parameters") or body.get("params")
-    if params:
-        row["params"] = params
-    if body.get("executionMode") in ("paper", "live") and body["executionMode"] != row.get("mode"):
-        # Queue switch only while the worker is NOT running (mode is load-bearing
-        # for sizing/fees/live routing — hot-switching would corrupt PnL).
-        if row.get("status") == "active":
-            raise HTTPException(status_code=409, detail="stop the instance before switching execution queues (paper<->live)")
-        row["mode"] = body["executionMode"]
-    next_code = _bounded_code(_sent_str(body, "code")) if "code" in body else None
-    next_description = _sent_str(body, "description") if "description" in body else None
-    next_symbol = row["symbol"]
-    next_interval = int(row["interval_min"])
-    symbol_changed = False
-    interval_changed = False
+    requested_name = body["name"] if isinstance(body.get("name"), str) and body.get("name") else None
+    requested_params = body.get("parameters") or body.get("params")
+    requested_mode = body.get("executionMode") if body.get("executionMode") in ("paper", "live") else None
+    requested_code = _bounded_code(_sent_str(body, "code")) if "code" in body else None
+    requested_description = _sent_str(body, "description") if "description" in body else None
+    requested_symbol: Optional[str] = None
     if "assetPair" in body or "pair" in body:
         raw_pair = body["assetPair"] if "assetPair" in body else body.get("pair")
-        parsed_pair = _parse_asset_pair(raw_pair)
-        symbol_changed = parsed_pair != row["symbol"]
-        next_symbol = parsed_pair
+        requested_symbol = _parse_asset_pair(raw_pair)
+    requested_interval: Optional[int] = None
     if "interval" in body:
-        parsed_interval = _parse_interval_min(body["interval"])
-        interval_changed = parsed_interval != int(row["interval_min"])
-        next_interval = parsed_interval
-    if symbol_changed or interval_changed:
-        blocked = _binding_block_reason(app, row, sid)
-        if blocked:
-            raise HTTPException(status_code=409, detail=blocked)
-    if "code" in body:
-        row["code"] = next_code
-    if "description" in body:
-        row["description"] = next_description
-    row["symbol"] = next_symbol
-    row["interval_min"] = next_interval
-    app.lake.upsert_instance(row)
-    # refresh the live runtime's params so a running worker picks them up
+        requested_interval = _parse_interval_min(body["interval"])
     with app.engine._lock:
+        fresh = app.lake.get_instance(sid)
+        if not fresh:
+            raise HTTPException(status_code=404, detail="instance not found")
+        symbol_changed = requested_symbol is not None and requested_symbol != fresh["symbol"]
+        interval_changed = requested_interval is not None and requested_interval != int(fresh["interval_min"])
+        if symbol_changed or interval_changed:
+            blocked = _binding_block_reason(app, fresh, sid)
+            if blocked:
+                raise HTTPException(status_code=409, detail=blocked)
+            commit = app.engine._before_binding_commit
+            if commit is not None:
+                commit()
+                fresh = app.lake.get_instance(sid)
+                if not fresh:
+                    raise HTTPException(status_code=404, detail="instance not found")
+                symbol_changed = requested_symbol is not None and requested_symbol != fresh["symbol"]
+                interval_changed = requested_interval is not None and requested_interval != int(fresh["interval_min"])
+                if symbol_changed or interval_changed:
+                    blocked = _binding_block_reason(app, fresh, sid)
+                    if blocked:
+                        raise HTTPException(status_code=409, detail=blocked)
+        changes: Dict[str, Any] = {}
+        if requested_name is not None:
+            changes["name"] = requested_name
+        if requested_params:
+            changes["params"] = requested_params
+        if requested_mode is not None and requested_mode != fresh.get("mode"):
+            # Queue switch only while the worker is NOT running (mode is load-bearing
+            # for sizing/fees/live routing — hot-switching would corrupt PnL).
+            if fresh.get("status") == "active":
+                raise HTTPException(status_code=409, detail="stop the instance before switching execution queues (paper<->live)")
+            changes["mode"] = requested_mode
+        if "code" in body:
+            changes["code"] = requested_code
+        if "description" in body:
+            changes["description"] = requested_description
+        if symbol_changed and requested_symbol is not None:
+            changes["symbol"] = requested_symbol
+        if interval_changed and requested_interval is not None:
+            changes["interval_min"] = requested_interval
+        app.lake.update_instance_columns(sid, changes)
         rt = app.engine.instances.get(sid)
-        if rt and params:
+        if rt and requested_params:
             try:
-                rt.params = rt.strategy.clamp_genes(dict(params))
+                rt.params = rt.strategy.clamp_genes(dict(requested_params))
                 rt.spec["params"] = rt.params
             except Exception:
                 pass
         if rt:
-            # Pair and interval reach the worker only after the 409 guard above.
-            if symbol_changed:
-                rt.spec["symbol"] = row["symbol"]
-            if interval_changed:
-                rt.spec["interval_min"] = row["interval_min"]
-            rt.spec["description"] = row.get("description")
-            rt.spec["code"] = row.get("code")
-    stored = app.lake.get_instance(sid)
+            if symbol_changed and requested_symbol is not None:
+                rt.spec["symbol"] = requested_symbol
+            if interval_changed and requested_interval is not None:
+                rt.spec["interval_min"] = requested_interval
+            if "description" in body:
+                rt.spec["description"] = requested_description
+            if "code" in body:
+                rt.spec["code"] = requested_code
+            if requested_name is not None:
+                rt.spec["name"] = requested_name
+        stored = app.lake.get_instance(sid)
     if stored is None:
         raise HTTPException(status_code=500, detail="instance disappeared after update")
     return _instance_to_strategy_view(stored)
@@ -1773,14 +1788,16 @@ def strategies_archive(request: Request, sid: str):
 @router.post("/api/strategies/{sid}/restore")
 def strategies_restore(request: Request, sid: str):
     app = _app(request)
-    row = app.lake.get_instance(sid)
-    if not row:
-        raise HTTPException(status_code=404, detail="instance not found")
-    result = app.engine.toggle_instance(sid)
+    with app.engine._lock:
+        row = app.lake.get_instance(sid)
+        if not row:
+            raise HTTPException(status_code=404, detail="instance not found")
+        result = app.engine.toggle_instance(sid)
+        stored = app.lake.get_instance(sid) or row
     return {
         "success": True,
         "result": result,
-        "strategy": _instance_to_strategy_view(app.lake.get_instance(sid) or row),
+        "strategy": _instance_to_strategy_view(stored),
     }
 
 
@@ -2787,10 +2804,11 @@ def workers_spawn_logic(request: Request, bot_id: str):
 @router.post("/api/quant/workers/{bot_id}/toggle")
 def workers_toggle(request: Request, bot_id: str):
     app = _app(request)
-    row = app.engine.toggle_instance(bot_id)
-    if not row:
-        raise HTTPException(status_code=404, detail=f"instance '{bot_id}' not found")
-    bot = next((w for w in app.engine.worker_view() if w["id"] == bot_id), _instance_to_strategy_view(row))
+    with app.engine._lock:
+        row = app.engine.toggle_instance(bot_id)
+        if not row:
+            raise HTTPException(status_code=404, detail=f"instance '{bot_id}' not found")
+        bot = next((w for w in app.engine.worker_view() if w["id"] == bot_id), _instance_to_strategy_view(row))
     return {"success": True, "bot": bot, "message": f"status -> {row['status']}"}
 
 
@@ -3160,7 +3178,8 @@ async def run_control(request: Request):
             if row.get("mode") == "live":
                 kind = "futures" if str(row.get("market_type", "")).upper() == "PERP" else "spot"
                 _require_live_execution(request, kind)
-            return {"success": True, "result": app.engine.resume_instance(row["id"])}
+            with app.engine._lock:
+                return {"success": True, "result": app.engine.resume_instance(row["id"])}
         raise HTTPException(status_code=422, detail="provide an instance id to start")
     if action in ("stop", "pause"):
         if instance_id:
