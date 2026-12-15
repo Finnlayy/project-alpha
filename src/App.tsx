@@ -1,3 +1,4 @@
+// Save and create show the HTTP status and error text, then reload the stored strategy instead of the registry template.
 import { useState, useEffect, useMemo, useRef, lazy, Suspense } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { 
@@ -16,6 +17,40 @@ import NavBar from "./components/NavBar";
 import ErrorBoundary from "./components/ErrorBoundary";
 import KrakenDualAuthModal from "./components/KrakenDualAuthModal";
 const LiveShow = lazy(() => import('./show/LiveShow'));
+
+function readHttpError(status: number, text: string): string {
+  let detail = text.trim();
+  if (detail.length === 0) {
+    detail = "empty response body";
+  } else {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (parsed !== null && typeof parsed === "object") {
+        const body = parsed as { detail?: unknown; error?: unknown };
+        if (typeof body.detail === "string" && body.detail.length > 0) {
+          detail = body.detail;
+        } else if (body.detail !== undefined) {
+          detail = JSON.stringify(body.detail);
+        } else if (typeof body.error === "string" && body.error.length > 0) {
+          detail = body.error;
+        }
+      }
+    } catch {
+      // Body is not JSON; the raw response text is the error.
+    }
+  }
+  return `HTTP ${status}: ${detail}`;
+}
+
+function strategyIdFromResponse(payload: unknown): string {
+  if (payload !== null && typeof payload === "object") {
+    const id = (payload as { id?: unknown }).id;
+    if (typeof id === "string" && id.length > 0) {
+      return id;
+    }
+  }
+  return "";
+}
 
 const MetricsPanel = lazy(() => import("./components/MetricsPanel"));
 const TerminalPanel = lazy(() => import("./components/TerminalPanel"));
@@ -244,57 +279,78 @@ export default function App() {
   };
 
   // ACTIONS
-  const handleUpdateStrategy = async (id: string, updates: Partial<TradingStrategy>) => {
+  const reloadSavedStrategy = async (id: string): Promise<TradingStrategy> => {
+    const res = await fetch("/api/strategies");
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(readHttpError(res.status, text));
+    }
+    let data: unknown;
     try {
-      const res = await fetch(`/api/strategies/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(updates)
-      });
-      if (!res.ok) {
-        const text = await res.text();
-        let errorMsg = `Server error (${res.status})`;
-        try {
-          const parsed = JSON.parse(text);
-          if (parsed.error) errorMsg = parsed.error;
-        } catch {}
-        console.error("Error updating strategy:", errorMsg);
-        return;
-      }
-      const updated = await res.json();
-      setStrategies(prev => prev.map(s => s.id === id ? updated : s));
-      if (selectedStrategy?.id === id) {
-        setSelectedStrategy(updated);
-      }
-    } catch (err) {
-      console.error("Error updating strategy:", err);
+      data = JSON.parse(text) as unknown;
+    } catch {
+      throw new Error(`HTTP ${res.status}: GET /api/strategies returned non-JSON`);
+    }
+    if (!Array.isArray(data)) {
+      throw new Error(`HTTP ${res.status}: GET /api/strategies did not return a list`);
+    }
+    const sanitized: TradingStrategy[] = data.map((item: unknown, index: number) => {
+      const row = (item !== null && typeof item === "object" ? item : {}) as TradingStrategy;
+      return {
+        ...row,
+        id: row.id || `strat-${Date.now()}-${index}`,
+        name: row.name || `Strategy ${index + 1}`,
+        status: row.status || "active",
+      };
+    });
+    setStrategies(sanitized);
+    const saved = sanitized.find((item) => item.id === id);
+    if (!saved) {
+      throw new Error(`HTTP ${res.status}: saved strategy ${id} is missing from GET /api/strategies`);
+    }
+    return saved;
+  };
+
+  const handleUpdateStrategy = async (id: string, updates: Partial<TradingStrategy>) => {
+    const res = await fetch(`/api/strategies/${id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(updates)
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(readHttpError(res.status, text));
+    }
+    const saved = await reloadSavedStrategy(id);
+    setStrategies((prev) => prev.map((item) => item.id === id ? saved : item));
+    if (selectedStrategy?.id === id) {
+      setSelectedStrategy(saved);
     }
   };
 
   const handleCreateStrategy = async (strategy: Partial<TradingStrategy>) => {
-    try {
-      const res = await fetch("/api/strategies", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(strategy)
-      });
-      if (!res.ok) {
-        const text = await res.text();
-        let errorMsg = `Server error (${res.status})`;
-        try {
-          const parsed = JSON.parse(text);
-          if (parsed.error) errorMsg = parsed.error;
-        } catch {}
-        console.error("Error creating strategy:", errorMsg);
-        return;
-      }
-      const created = await res.json();
-      setStrategies(prev => [...prev, created]);
-      setSelectedStrategy(created);
-      fetchLogsAndMetrics();
-    } catch (err) {
-      console.error("Error creating strategy:", err);
+    const res = await fetch("/api/strategies", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(strategy)
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(readHttpError(res.status, text));
     }
+    let created: unknown;
+    try {
+      created = JSON.parse(text) as unknown;
+    } catch {
+      throw new Error(`HTTP ${res.status}: create response was not JSON`);
+    }
+    const createdId = strategyIdFromResponse(created);
+    if (!createdId) {
+      throw new Error(`HTTP ${res.status}: create response missing id`);
+    }
+    const saved = await reloadSavedStrategy(createdId);
+    setSelectedStrategy(saved);
+    void fetchLogsAndMetrics();
   };
 
   const handleDeleteStrategy = async (id: string) => {

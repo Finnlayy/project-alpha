@@ -1,3 +1,4 @@
+# Strategy create/update stores code, description, asset pair, and interval; custom code without a strategy type is HTTP 422.
 """
 All API routes — every endpoint the UI consumes, backed by real engines.
 Nothing here returns fabricated data: when a source is unavailable the
@@ -29,11 +30,14 @@ from app.quant.lead_lag import cross_impact
 from app.quant.regime import classify_regime
 from app.quant.sentiment import sentiment_from_market_data
 from app.agents.rules import validate_program
+from app.data.routing import KRAKEN_INTERVALS
 from app.strategies.registry import REGISTRY, describe_strategy_code, get_strategy
 
 router = APIRouter()
 
 PAPER_BALANCE_DEFAULT = 10000.0
+_ASSET_PAIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_STRATEGY_TYPE_KEYS = ("strategyType", "strategy_type", "strategy")
 
 
 # -------------------------------------------------------------------- utils
@@ -1279,7 +1283,11 @@ def _instance_to_strategy_view(i: Dict[str, Any]) -> Dict[str, Any]:
         code = program_to_python(program)
     else:
         description = i.get("description") or get_strategy(i["strategy_type"]).description
-        code = describe_strategy_code(i["strategy_type"], i.get("params", {}))
+        stored_code = i.get("code")
+        if isinstance(stored_code, str) and stored_code != "":
+            code = stored_code
+        else:
+            code = describe_strategy_code(i["strategy_type"], i.get("params", {}))
     return {
         "id": i["id"],
         "name": i["name"],
@@ -1304,23 +1312,125 @@ def _instance_to_strategy_view(i: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _require_object(body: Any) -> Dict[str, Any]:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="request body must be a JSON object")
+    return body
+
+
+def _optional_str(body: Dict[str, Any], key: str) -> Optional[str]:
+    """Missing or JSON null → None. A present non-string is HTTP 422."""
+    if key not in body or body[key] is None:
+        return None
+    value = body[key]
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail=f"{key} must be a string")
+    return value
+
+
+def _sent_str(body: Dict[str, Any], key: str) -> Optional[str]:
+    """None when the key was omitted. A present value must be a string."""
+    if key not in body:
+        return None
+    value = body[key]
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail=f"{key} must be a string")
+    return value
+
+
+def _explicit_strategy_type(body: Dict[str, Any]) -> Optional[str]:
+    for key in _STRATEGY_TYPE_KEYS:
+        if key not in body or body[key] in (None, ""):
+            continue
+        value = body[key]
+        if not isinstance(value, str):
+            raise HTTPException(status_code=422, detail=f"{key} must be a string")
+        return value
+    return None
+
+
+def _parse_asset_pair(value: Any) -> str:
+    if not isinstance(value, str) or _ASSET_PAIR_RE.match(value) is None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"invalid assetPair {value!r}. Expected BASE/QUOTE using letters, digits, '.', '_' or '-'.",
+        )
+    return value
+
+
+def _parse_interval_min(value: Any) -> int:
+    if isinstance(value, bool):
+        raise HTTPException(status_code=422, detail="interval must be a Kraken OHLC minute value")
+    parsed: Optional[int] = None
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, float) and value.is_integer():
+        parsed = int(value)
+    elif isinstance(value, str) and value.isdigit():
+        parsed = int(value)
+    if parsed is None or parsed not in KRAKEN_INTERVALS:
+        known = ", ".join(str(item) for item in sorted(KRAKEN_INTERVALS))
+        raise HTTPException(
+            status_code=422,
+            detail=f"invalid interval {value!r}. Kraken OHLC minutes: {known}.",
+        )
+    return parsed
+
+
+def _persist_strategy_text(app: AppState, instance_id: str, code: Optional[str], description: Optional[str]) -> Dict[str, Any]:
+    stored = app.lake.get_instance(instance_id)
+    if stored is None:
+        raise HTTPException(status_code=500, detail="instance was not persisted")
+    if code is None and description is None:
+        return stored
+    if code is not None:
+        stored["code"] = code
+    if description is not None:
+        stored["description"] = description
+    app.lake.upsert_instance(stored)
+    reread = app.lake.get_instance(instance_id)
+    if reread is None:
+        raise HTTPException(status_code=500, detail="instance was not persisted")
+    return reread
+
+
 @router.post("/api/strategies")
 async def strategies_create(request: Request):
     app = _app(request)
-    body = await request.json()
-    strategy_type = body.get("strategyType") or body.get("strategy_type") or body.get("strategy") or "EMA_TREND_RSI"
+    body = _require_object(await request.json())
+    code = _optional_str(body, "code")
+    description = _optional_str(body, "description")
+    strategy_type = _explicit_strategy_type(body)
+    if strategy_type is None:
+        if code:
+            known = ", ".join(sorted(REGISTRY))
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "strategyType is required when code is set. "
+                    "Custom code is not stored as EMA_TREND_RSI. "
+                    f"Send one of: {known}."
+                ),
+            )
+        strategy_type = "EMA_TREND_RSI"
     if strategy_type not in REGISTRY:
         raise HTTPException(status_code=422, detail=f"unknown strategyType '{strategy_type}'. Known: {sorted(REGISTRY)}")
-    symbol = body.get("assetPair") or body.get("pair") or "BTC/USD"
+    symbol = _parse_asset_pair(body.get("assetPair") or body.get("pair") or "BTC/USD")
+    interval_raw = body.get("interval")
+    if interval_raw in (None, ""):
+        interval_min = int(app.settings.default_interval)
+    else:
+        interval_min = _parse_interval_min(interval_raw)
     row = app.engine.start_instance(
         strategy_type=strategy_type,
         name=body.get("name") or f"{strategy_type} on {symbol}",
         symbol=symbol,
-        interval_min=int(body.get("interval") or app.settings.default_interval),
+        interval_min=interval_min,
         params=body.get("parameters") or body.get("params") or {},
         mode="paper" if body.get("executionMode") in (None, "paper") else "paper",  # UI creation always starts paper
     )
-    return _instance_to_strategy_view(row)
+    stored = _persist_strategy_text(app, row["id"], code, description)
+    return _instance_to_strategy_view(stored)
 
 
 # ---------------------------------------------------------------- agent twins
@@ -1537,7 +1647,7 @@ async def strategies_update(request: Request, sid: str):
     row = app.lake.get_instance(sid)
     if not row:
         raise HTTPException(status_code=404, detail="instance not found")
-    body = await request.json()
+    body = _require_object(await request.json())
     if body.get("name"):
         row["name"] = body["name"]
     params = body.get("parameters") or body.get("params")
@@ -1549,6 +1659,15 @@ async def strategies_update(request: Request, sid: str):
         if row.get("status") == "active":
             raise HTTPException(status_code=409, detail="stop the instance before switching execution queues (paper<->live)")
         row["mode"] = body["executionMode"]
+    if "code" in body:
+        row["code"] = _sent_str(body, "code")
+    if "description" in body:
+        row["description"] = _sent_str(body, "description")
+    if "assetPair" in body or "pair" in body:
+        raw_pair = body["assetPair"] if "assetPair" in body else body.get("pair")
+        row["symbol"] = _parse_asset_pair(raw_pair)
+    if "interval" in body:
+        row["interval_min"] = _parse_interval_min(body["interval"])
     app.lake.upsert_instance(row)
     # refresh the live runtime's params so a running worker picks them up
     with app.engine._lock:
@@ -1559,7 +1678,15 @@ async def strategies_update(request: Request, sid: str):
                 rt.spec["params"] = rt.params
             except Exception:
                 pass
-    return _instance_to_strategy_view(row)
+        if rt:
+            rt.spec["symbol"] = row["symbol"]
+            rt.spec["interval_min"] = row["interval_min"]
+            rt.spec["description"] = row.get("description")
+            rt.spec["code"] = row.get("code")
+    stored = app.lake.get_instance(sid)
+    if stored is None:
+        raise HTTPException(status_code=500, detail="instance disappeared after update")
+    return _instance_to_strategy_view(stored)
 
 
 @router.delete("/api/strategies/{sid}")

@@ -1,3 +1,4 @@
+// Strategy save and create failures show the HTTP status and error text instead of a success message.
 import { useState, useEffect } from "react";
 import { 
   Sparkles, Bot, AlertTriangle, Lightbulb, Check, ChevronRight, 
@@ -182,23 +183,30 @@ export default function AIReviewer({
       if (onReloadStrategies) await onReloadStrategies();
       setTimeout(() => setApplySuccessMsg(null), 3500);
     } catch (err) {
-      console.error("Failed to apply tweaks:", err);
+      const message = err instanceof Error ? err.message : String(err);
+      setErrorMsg(message);
     }
   };
 
   // Save tweaked strategy as a new strategy entry
-  const handleSaveTweaksAsNew = () => {
+  const handleSaveTweaksAsNew = async () => {
     if (!tweakedResult) return;
-    onInsertGeneratedStrategy({
-      name: tweakedResult.name,
-      description: tweakedResult.description,
-      assetPair: tweakedResult.assetPair,
-      interval: tweakedResult.interval,
-      parameters: tweakedResult.parameters,
-      code: tweakedResult.code
-    });
-    setApplySuccessMsg("✅ Tweaked version saved as a new strategy!");
-    setTimeout(() => setApplySuccessMsg(null), 3500);
+    setErrorMsg(null);
+    try {
+      await onInsertGeneratedStrategy({
+        name: tweakedResult.name,
+        description: tweakedResult.description,
+        assetPair: tweakedResult.assetPair,
+        interval: tweakedResult.interval,
+        parameters: tweakedResult.parameters,
+        code: tweakedResult.code
+      });
+      setApplySuccessMsg("✅ Tweaked version saved as a new strategy!");
+      setTimeout(() => setApplySuccessMsg(null), 3500);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setErrorMsg(message);
+    }
   };
 
   return (
@@ -369,9 +377,14 @@ export default function AIReviewer({
 
                 <button
                   onClick={() => {
-                    onInsertGeneratedStrategy(aiResult);
-                    setAiResult(null);
-                    setPrompt("");
+                    setErrorMsg(null);
+                    void Promise.resolve(onInsertGeneratedStrategy(aiResult)).then(() => {
+                      setAiResult(null);
+                      setPrompt("");
+                    }).catch((err: unknown) => {
+                      const message = err instanceof Error ? err.message : String(err);
+                      setErrorMsg(message);
+                    });
                   }}
                   className="w-full bg-emerald-500 hover:bg-emerald-400 text-black py-2 rounded text-xs font-mono font-bold flex items-center justify-center space-x-1.5 transition-all"
                 >

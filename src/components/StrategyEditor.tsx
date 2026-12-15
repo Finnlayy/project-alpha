@@ -1,3 +1,4 @@
+// Save and create errors stay on screen, and a registry template does not replace the user's code.
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import { 
   Code, Settings, Play, Square, Save, Trash2, Plus, 
@@ -8,6 +9,16 @@ import {
 import { TradingStrategy, StrategyManifest, KrakenSymbolInfo } from "../types";
 import KrakenSymbolModal from "./KrakenSymbolModal";
 import { StrategyQueueConfirmModal } from "./StrategyQueueConfirmModal";
+
+const REGISTRY_TEMPLATE_MARK = "executed by app/strategies/registry.py";
+
+function isRegistryTemplateCode(source: string): boolean {
+  return source.includes(REGISTRY_TEMPLATE_MARK);
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 const KRAKEN_OFFICIAL_TIMEFRAMES = [
   { value: 1, label: "1m (1 Minute)", ohlc: "Kraken OHLC 1m" },
@@ -57,7 +68,9 @@ export default function StrategyEditor({
   const [paramsStr, setParamsStr] = useState("{}");
   const [isCreating, setIsCreating] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [isTriggeringEmergency, setIsTriggeringEmergency] = useState(false);
+  const loadedStrategyId = useRef<string | null>(null);
   const [emergencyFeedback, setEmergencyFeedback] = useState<string | null>(null);
 
   // Manifest modal state
@@ -101,7 +114,7 @@ export default function StrategyEditor({
       });
       setIsQueueConfirmOpen(false);
     } catch (err) {
-      console.error("Failed to switch strategy queue:", err);
+      setSaveError(errorText(err));
     } finally {
       setIsSwitchingQueue(false);
     }
@@ -261,19 +274,30 @@ export default function StrategyEditor({
     setTimeout(() => setCopied(false), 2000);
   };
 
-  // Synchronize inputs when selected strategy changes
+  // Load the server record when the selection changes. A registry template must
+  // not replace code the user already has open for this same strategy.
   useEffect(() => {
-    if (selectedStrategy && !isCreating) {
-      setCode(selectedStrategy.code);
-      setName(selectedStrategy.name);
-      setDescription(selectedStrategy.description);
-      setAssetPair(selectedStrategy.assetPair);
-      setIntervalVal(selectedStrategy.interval);
-      setExecutionMode(selectedStrategy.executionMode || 'paper');
-      setHardStopEnabled(selectedStrategy.hardStopEnabled !== undefined ? selectedStrategy.hardStopEnabled : Boolean(selectedStrategy.parameters?.globalHardStopEnabled ?? true));
-      setHardStopPercent(selectedStrategy.hardStopPercent !== undefined ? selectedStrategy.hardStopPercent : Number(selectedStrategy.parameters?.globalHardStopPercent ?? 5.0));
-      setParamsStr(JSON.stringify(selectedStrategy.parameters, null, 2));
+    if (isCreating || !selectedStrategy) {
+      loadedStrategyId.current = null;
+      return;
     }
+    const idChanged = loadedStrategyId.current !== selectedStrategy.id;
+    loadedStrategyId.current = selectedStrategy.id;
+    setName(selectedStrategy.name);
+    setDescription(selectedStrategy.description);
+    setAssetPair(selectedStrategy.assetPair);
+    setIntervalVal(selectedStrategy.interval);
+    setExecutionMode(selectedStrategy.executionMode || 'paper');
+    setHardStopEnabled(selectedStrategy.hardStopEnabled !== undefined ? selectedStrategy.hardStopEnabled : Boolean(selectedStrategy.parameters?.globalHardStopEnabled ?? true));
+    setHardStopPercent(selectedStrategy.hardStopPercent !== undefined ? selectedStrategy.hardStopPercent : Number(selectedStrategy.parameters?.globalHardStopPercent ?? 5.0));
+    setParamsStr(JSON.stringify(selectedStrategy.parameters, null, 2));
+    setCode((current) => {
+      const incoming = selectedStrategy.code ?? "";
+      if (!idChanged && isRegistryTemplateCode(incoming) && current !== incoming) {
+        return current;
+      }
+      return incoming;
+    });
   }, [selectedStrategy, isCreating]);
 
   const handleTriggerEmergencyStop = async () => {
@@ -310,18 +334,23 @@ export default function StrategyEditor({
   const handleSave = async () => {
     if (!selectedStrategy) return;
     setIsSaving(true);
+    setSaveError(null);
     try {
-      let parsedParams = {};
+      let parsedParams: Record<string, unknown> = {};
       try {
-        parsedParams = JSON.parse(paramsStr);
-      } catch (err) {
+        const parsed: unknown = JSON.parse(paramsStr);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          alert("Parameters must be valid JSON object.");
+          return;
+        }
+        parsedParams = parsed as Record<string, unknown>;
+      } catch {
         alert("Parameters must be valid JSON object.");
-        setIsSaving(false);
         return;
       }
 
-      (parsedParams as any).globalHardStopEnabled = hardStopEnabled;
-      (parsedParams as any).globalHardStopPercent = hardStopPercent;
+      parsedParams.globalHardStopEnabled = hardStopEnabled;
+      parsedParams.globalHardStopPercent = hardStopPercent;
 
       await onUpdateStrategy(selectedStrategy.id, {
         code,
@@ -332,8 +361,10 @@ export default function StrategyEditor({
         executionMode,
         hardStopEnabled,
         hardStopPercent,
-        parameters: parsedParams
+        parameters: parsedParams as TradingStrategy["parameters"]
       });
+    } catch (err) {
+      setSaveError(errorText(err));
     } finally {
       setIsSaving(false);
     }
@@ -341,18 +372,23 @@ export default function StrategyEditor({
 
   const handleCreateNew = async () => {
     setIsSaving(true);
+    setSaveError(null);
     try {
-      let parsedParams = {};
+      let parsedParams: Record<string, unknown> = {};
       try {
-        parsedParams = JSON.parse(paramsStr);
-      } catch (err) {
+        const parsed: unknown = JSON.parse(paramsStr);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          alert("Parameters must be valid JSON.");
+          return;
+        }
+        parsedParams = parsed as Record<string, unknown>;
+      } catch {
         alert("Parameters must be valid JSON.");
-        setIsSaving(false);
         return;
       }
 
-      (parsedParams as any).globalHardStopEnabled = hardStopEnabled;
-      (parsedParams as any).globalHardStopPercent = hardStopPercent;
+      parsedParams.globalHardStopEnabled = hardStopEnabled;
+      parsedParams.globalHardStopPercent = hardStopPercent;
 
       await onCreateStrategy({
         name: name || "New Trading Strategy",
@@ -362,10 +398,12 @@ export default function StrategyEditor({
         executionMode,
         hardStopEnabled,
         hardStopPercent,
-        parameters: parsedParams,
+        parameters: parsedParams as TradingStrategy["parameters"],
         code: code || `// Custom trading script\nif (currentPrice > parameters.threshold) {\n  executeOrder('sell', 0.1);\n}`
       });
       setIsCreating(false);
+    } catch (err) {
+      setSaveError(errorText(err));
     } finally {
       setIsSaving(false);
     }
@@ -1088,6 +1126,11 @@ if (diff > parameters.threshold) {
               <span>{isCreating ? "Deploy Worker" : "Commit Changes"}</span>
             </button>
           </div>
+          {saveError && (
+            <div role="alert" className="px-4 py-2 bg-rose-950/80 border-b border-rose-800 text-rose-200 text-xs font-mono whitespace-pre-wrap">
+              {saveError}
+            </div>
+          )}
 
           <div className="flex-1 flex min-h-0">
             {/* Simulated Line numbers */}

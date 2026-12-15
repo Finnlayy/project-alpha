@@ -1,3 +1,4 @@
+# Persists user strategy source on instances.code (NULL for rows that predate the column).
 """
 Real DuckDB-backed data lake.
 
@@ -147,6 +148,8 @@ class DataLake:
 
         if "program_json" not in columns("instances"):
             self._conn.execute("ALTER TABLE instances ADD COLUMN program_json VARCHAR")
+        if "code" not in columns("instances"):
+            self._conn.execute("ALTER TABLE instances ADD COLUMN code VARCHAR")
         if "program_json" not in columns("agents"):
             self._conn.execute("ALTER TABLE agents ADD COLUMN program_json VARCHAR")
         inst_cols = columns("instances")
@@ -273,8 +276,8 @@ class DataLake:
                    (id, strategy_type, name, symbol, interval_min, mode, status,
                     params_json, created_at, stopped_at, stop_reason, initial_balance,
                     genome_source, description, program_json,
-                    ranked_name, ranked_name_at, ranked_rank)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ranked_name, ranked_name_at, ranked_rank, code)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 [
                     inst["id"], inst.get("strategy_type", ""), inst.get("name", ""), inst.get("symbol", ""),
                     int(inst.get("interval_min") or 15), inst.get("mode", "paper"), inst.get("status", "active"),
@@ -286,6 +289,7 @@ class DataLake:
                     # a minted leaderboard name is permanent once assigned
                     inst.get("ranked_name"), inst.get("ranked_name_at"),
                     inst.get("ranked_rank"),
+                    inst.get("code"),
                 ],
             )
 
@@ -428,11 +432,17 @@ class DataLake:
             cols = ("id", "strategy_type", "name", "symbol", "interval_min", "mode", "status",
                     "params_json", "created_at", "stopped_at", "stop_reason", "initial_balance",
                     "genome_source", "description", "program_json", "ranked_name",
-                    "ranked_name_at", "ranked_rank")
+                    "ranked_name_at", "ranked_rank", "code")
             d = dict(zip(cols, row))
         d["params"] = json.loads(d.pop("params_json") or "{}")
         raw = d.pop("program_json", None)
         d["program"] = json.loads(raw) if raw else None
+        stored_code = d.get("code")
+        if stored_code is not None and not isinstance(stored_code, str):
+            raise ValueError(
+                f"instances.code must be a string or NULL, got {type(stored_code).__name__}"
+            )
+        d["code"] = stored_code
         return d
 
     # ------------------------------------------------------------------- trades
