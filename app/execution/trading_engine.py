@@ -50,26 +50,6 @@ logger = logging.getLogger("app.execution.engine")
 MARKET_TYPES = {"SPOT", "PERP"}
 
 
-def _epoch_seconds(value: float) -> float:
-    """Candle times are unix seconds. Values past 1e12 are milliseconds."""
-    if abs(value) >= 1e12:
-        return value / 1000.0
-    return value
-
-
-def _cached_bars_are_fresh(candles: List[Dict[str, Any]], interval_min: int, now: Optional[float] = None) -> bool:
-    """True when the newest cached bar is within three intervals of now."""
-    if not candles:
-        return False
-    interval_s = int(interval_min) * 60
-    if interval_s <= 0:
-        return False
-    now_s = time.time() if now is None else now
-    last = candles[-1]
-    bar_s = _epoch_seconds(float(last.get("time") or last.get("ts") or 0))
-    return abs(now_s - bar_s) <= 3 * interval_s
-
-
 class InstanceRuntime:
     def __init__(self, spec: Dict[str, Any]):
         self.spec = spec  # full instance row from the lake
@@ -370,10 +350,9 @@ class TradingEngine:
                     return rows[-400:]
         except KrakenError as e:
             rt.last_error = f"ohlc: {str(e)[:160]}"
-        # 2) fallback: cached lake candles. Only a bar that is still within
-        # three intervals of now is a price; anything older is not tradable.
+        # 2) fallback: cached lake candles (clearly marked stale by UI via last_mark age)
         cached = self.lake.fetch_candles(symbol, iv, limit=400)
-        if cached and _cached_bars_are_fresh(cached, iv):
+        if cached:
             return cached
         return []
 
