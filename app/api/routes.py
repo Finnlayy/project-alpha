@@ -1,4 +1,4 @@
-# Strategy create/update stores code, description, asset pair, and interval; custom code without a strategy type is HTTP 422.
+# Strategy source is stored with a 65536-character cap; pair and interval changes are rejected while the worker is active, running, or in a position.
 """
 All API routes — every endpoint the UI consumes, backed by real engines.
 Nothing here returns fabricated data: when a source is unavailable the
@@ -36,6 +36,9 @@ from app.strategies.registry import REGISTRY, describe_strategy_code, get_strate
 router = APIRouter()
 
 PAPER_BALANCE_DEFAULT = 10000.0
+# Editor source is text, not an executable blob. 64 KiB is enough for a strategy
+# listing and rejects the multi-megabyte bodies that previously returned 200.
+MAX_STRATEGY_CODE_CHARS = 65536
 _ASSET_PAIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 _STRATEGY_TYPE_KEYS = ("strategyType", "strategy_type", "strategy")
 
@@ -1338,6 +1341,23 @@ def _sent_str(body: Dict[str, Any], key: str) -> Optional[str]:
     return value
 
 
+def _bounded_code(code: Optional[str]) -> Optional[str]:
+    """None means the field was omitted. An empty string is rejected, not stored as the template."""
+    if code is None:
+        return None
+    if code == "":
+        raise HTTPException(
+            status_code=422,
+            detail="code must be a non-empty string. Omit code to keep the registry template.",
+        )
+    if len(code) > MAX_STRATEGY_CODE_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"code is {len(code)} characters; the maximum is {MAX_STRATEGY_CODE_CHARS}.",
+        )
+    return code
+
+
 def _explicit_strategy_type(body: Dict[str, Any]) -> Optional[str]:
     for key in _STRATEGY_TYPE_KEYS:
         if key not in body or body[key] in (None, ""):
@@ -1377,6 +1397,22 @@ def _parse_interval_min(value: Any) -> int:
     return parsed
 
 
+def _binding_block_reason(app: AppState, row: Dict[str, Any], sid: str) -> Optional[str]:
+    """Why assetPair or interval must not change. None when the worker is idle and flat."""
+    blocked: List[str] = []
+    if row.get("status") == "active":
+        blocked.append("active")
+    with app.engine._lock:
+        rt = app.engine.instances.get(sid)
+        if rt is not None and rt.loop_started:
+            blocked.append("running")
+        if rt is not None and rt.position:
+            blocked.append("open position")
+    if not blocked:
+        return None
+    return "stop the instance before changing assetPair or interval (" + ", ".join(blocked) + ")"
+
+
 def _persist_strategy_text(app: AppState, instance_id: str, code: Optional[str], description: Optional[str]) -> Dict[str, Any]:
     stored = app.lake.get_instance(instance_id)
     if stored is None:
@@ -1398,7 +1434,7 @@ def _persist_strategy_text(app: AppState, instance_id: str, code: Optional[str],
 async def strategies_create(request: Request):
     app = _app(request)
     body = _require_object(await request.json())
-    code = _optional_str(body, "code")
+    code = _bounded_code(_optional_str(body, "code"))
     description = _optional_str(body, "description")
     strategy_type = _explicit_strategy_type(body)
     if strategy_type is None:
@@ -1659,15 +1695,31 @@ async def strategies_update(request: Request, sid: str):
         if row.get("status") == "active":
             raise HTTPException(status_code=409, detail="stop the instance before switching execution queues (paper<->live)")
         row["mode"] = body["executionMode"]
-    if "code" in body:
-        row["code"] = _sent_str(body, "code")
-    if "description" in body:
-        row["description"] = _sent_str(body, "description")
+    next_code = _bounded_code(_sent_str(body, "code")) if "code" in body else None
+    next_description = _sent_str(body, "description") if "description" in body else None
+    next_symbol = row["symbol"]
+    next_interval = int(row["interval_min"])
+    symbol_changed = False
+    interval_changed = False
     if "assetPair" in body or "pair" in body:
         raw_pair = body["assetPair"] if "assetPair" in body else body.get("pair")
-        row["symbol"] = _parse_asset_pair(raw_pair)
+        parsed_pair = _parse_asset_pair(raw_pair)
+        symbol_changed = parsed_pair != row["symbol"]
+        next_symbol = parsed_pair
     if "interval" in body:
-        row["interval_min"] = _parse_interval_min(body["interval"])
+        parsed_interval = _parse_interval_min(body["interval"])
+        interval_changed = parsed_interval != int(row["interval_min"])
+        next_interval = parsed_interval
+    if symbol_changed or interval_changed:
+        blocked = _binding_block_reason(app, row, sid)
+        if blocked:
+            raise HTTPException(status_code=409, detail=blocked)
+    if "code" in body:
+        row["code"] = next_code
+    if "description" in body:
+        row["description"] = next_description
+    row["symbol"] = next_symbol
+    row["interval_min"] = next_interval
     app.lake.upsert_instance(row)
     # refresh the live runtime's params so a running worker picks them up
     with app.engine._lock:
@@ -1679,8 +1731,11 @@ async def strategies_update(request: Request, sid: str):
             except Exception:
                 pass
         if rt:
-            rt.spec["symbol"] = row["symbol"]
-            rt.spec["interval_min"] = row["interval_min"]
+            # Pair and interval reach the worker only after the 409 guard above.
+            if symbol_changed:
+                rt.spec["symbol"] = row["symbol"]
+            if interval_changed:
+                rt.spec["interval_min"] = row["interval_min"]
             rt.spec["description"] = row.get("description")
             rt.spec["code"] = row.get("code")
     stored = app.lake.get_instance(sid)

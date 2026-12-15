@@ -1,4 +1,4 @@
-# Proves user strategy code, description, pair, and interval persist across reload and a new lake on the same file.
+# Strategy source is capped at 65536 characters. Pair and interval changes wait until the worker is idle and flat.
 """User strategy source is stored on the instance and returned as written.
 
 Custom code without a strategyType is rejected. The registry has no custom-code
@@ -13,6 +13,7 @@ import duckdb
 import pytest
 from fastapi.testclient import TestClient
 
+from app.api.routes import MAX_STRATEGY_CODE_CHARS
 from app.storage.lake import SCHEMA, DataLake
 from app.strategies.registry import describe_strategy_code
 
@@ -42,6 +43,11 @@ def api(tmp_path, monkeypatch):
     fastapi_app, db_path = _prepare(tmp_path, monkeypatch)
     with TestClient(fastapi_app) as client:
         yield client, db_path
+
+
+def _pause(client: TestClient, sid: str) -> None:
+    res = client.post("/api/run", json={"action": "pause", "id": sid})
+    assert res.status_code == 200, res.text
 
 
 def _listed(client: TestClient, sid: str) -> Dict[str, Any]:
@@ -106,6 +112,7 @@ def test_put_code_description_pair_and_interval_persist(api):
     sid = created.json()["id"]
     template = created.json()["code"]
     assert "executed by app/strategies/registry.py" in template
+    _pause(client, sid)
 
     updated = client.put(f"/api/strategies/{sid}", json={
         "code": CUSTOM_CODE,
@@ -172,6 +179,7 @@ def test_put_survives_reload_and_a_new_lake_on_the_same_storage(tmp_path, monkey
         })
         assert created.status_code == 200, created.text
         sid = created.json()["id"]
+        _pause(client, sid)
         updated = client.put(f"/api/strategies/{sid}", json={
             "code": CUSTOM_CODE,
             "description": DESCRIPTION,
@@ -196,6 +204,116 @@ def test_put_survives_reload_and_a_new_lake_on_the_same_storage(tmp_path, monkey
         assert row["strategy_type"] == "EMA_TREND_RSI"
     finally:
         restarted.close()
+
+
+def test_code_and_description_edit_while_active_pair_and_interval_are_409(api):
+    client, _ = api
+    created = client.post("/api/strategies", json={
+        "strategyType": "EMA_TREND_RSI",
+        "name": "live binding",
+        "assetPair": "BTC/USD",
+        "interval": 60,
+        "code": CUSTOM_CODE,
+        "description": "original",
+    })
+    assert created.status_code == 200, created.text
+    sid = created.json()["id"]
+    assert created.json()["status"] == "active"
+
+    edited = client.put(f"/api/strategies/{sid}", json={
+        "code": CUSTOM_CODE + "// still ours\n",
+        "description": "updated while active",
+    })
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["code"] == CUSTOM_CODE + "// still ours\n"
+    assert edited.json()["description"] == "updated while active"
+    assert edited.json()["assetPair"] == "BTC/USD"
+    assert edited.json()["interval"] == 60
+
+    moved = client.put(f"/api/strategies/{sid}", json={"assetPair": "ETH/USD"})
+    assert moved.status_code == 409, moved.text
+    assert "active" in moved.json()["detail"]
+    assert _listed(client, sid)["assetPair"] == "BTC/USD"
+    assert _listed(client, sid)["code"].endswith("// still ours\n")
+
+    retimed = client.put(f"/api/strategies/{sid}", json={"interval": 15})
+    assert retimed.status_code == 409, retimed.text
+    assert _listed(client, sid)["interval"] == 60
+
+
+def test_open_position_and_running_worker_block_pair_change(api):
+    client, _ = api
+    created = client.post("/api/strategies", json={
+        "strategyType": "DONCHIAN_BREAKOUT",
+        "name": "flat later",
+        "assetPair": "BTC/USD",
+        "interval": 60,
+    })
+    sid = created.json()["id"]
+    _pause(client, sid)
+    state = client.app.state.alpha
+    runtime = state.engine.instances[sid]
+    runtime.position = {"side": "long", "id": "still-open"}
+    runtime.loop_started = False
+    held = client.put(f"/api/strategies/{sid}", json={"assetPair": "ETH/USD"})
+    assert held.status_code == 409, held.text
+    assert "open position" in held.json()["detail"]
+    assert _listed(client, sid)["assetPair"] == "BTC/USD"
+
+    runtime.position = None
+    runtime.loop_started = True
+    running = client.put(f"/api/strategies/{sid}", json={"interval": 15})
+    assert running.status_code == 409, running.text
+    assert "running" in running.json()["detail"]
+    assert _listed(client, sid)["interval"] == 60
+
+    runtime.loop_started = False
+    released = client.put(f"/api/strategies/{sid}", json={
+        "assetPair": "ETH/USD",
+        "interval": 15,
+        "code": CUSTOM_CODE,
+        "description": DESCRIPTION,
+    })
+    assert released.status_code == 200, released.text
+    assert released.json()["assetPair"] == "ETH/USD"
+    assert released.json()["interval"] == 15
+    assert released.json()["code"] == CUSTOM_CODE
+
+
+def test_empty_code_is_422_and_oversized_code_is_413(api):
+    client, _ = api
+    created = client.post("/api/strategies", json={
+        "strategyType": "EMA_TREND_RSI",
+        "name": "bounded",
+        "assetPair": "BTC/USD",
+        "interval": 60,
+        "code": CUSTOM_CODE,
+    })
+    sid = created.json()["id"]
+    empty = client.put(f"/api/strategies/{sid}", json={"code": ""})
+    assert empty.status_code == 422, empty.text
+    assert _listed(client, sid)["code"] == CUSTOM_CODE
+
+    huge = "x" * (MAX_STRATEGY_CODE_CHARS + 1)
+    oversized = client.put(f"/api/strategies/{sid}", json={"code": huge})
+    assert oversized.status_code == 413, oversized.text
+    assert _listed(client, sid)["code"] == CUSTOM_CODE
+
+    rejected = client.post("/api/strategies", json={
+        "strategyType": "EMA_TREND_RSI",
+        "name": "too big",
+        "code": huge,
+    })
+    assert rejected.status_code == 413, rejected.text
+    assert all(row["name"] != "too big" for row in client.get("/api/strategies").json())
+
+    blank = client.post("/api/strategies", json={
+        "strategyType": "EMA_TREND_RSI",
+        "name": "blank code",
+        "code": "",
+    })
+    assert blank.status_code == 422, blank.text
+    assert all(row["name"] != "blank code" for row in client.get("/api/strategies").json())
 
 
 def test_legacy_instances_gain_a_null_code_column(tmp_path):

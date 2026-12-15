@@ -1,4 +1,4 @@
-// Save and create errors stay on screen, and a registry template does not replace the user's code.
+// Create sends a selected registry strategy type. Pair changes on a live worker are refused by the API.
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import { 
   Code, Settings, Play, Square, Save, Trash2, Plus, 
@@ -11,6 +11,15 @@ import KrakenSymbolModal from "./KrakenSymbolModal";
 import { StrategyQueueConfirmModal } from "./StrategyQueueConfirmModal";
 
 const REGISTRY_TEMPLATE_MARK = "executed by app/strategies/registry.py";
+// Local boilerplates are not registry types. Only the EMA Breakout snippet
+// names an existing registry strategy.
+const BOILERPLATE_REGISTRY_TYPE: Record<string, string> = {
+  breakout: "EMA_TREND_RSI",
+};
+
+type RegistryTemplateResponse = {
+  templates?: Array<{ strategyType?: unknown }>;
+};
 
 function isRegistryTemplateCode(source: string): boolean {
   return source.includes(REGISTRY_TEMPLATE_MARK);
@@ -18,6 +27,19 @@ function isRegistryTemplateCode(source: string): boolean {
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function registryTypesFrom(body: unknown): string[] {
+  if (body === null || typeof body !== "object") return [];
+  const templates = (body as RegistryTemplateResponse).templates;
+  if (!Array.isArray(templates)) return [];
+  const types: string[] = [];
+  for (const item of templates) {
+    if (item && typeof item.strategyType === "string" && item.strategyType.length > 0 && !types.includes(item.strategyType)) {
+      types.push(item.strategyType);
+    }
+  }
+  return types;
 }
 
 const KRAKEN_OFFICIAL_TIMEFRAMES = [
@@ -69,8 +91,28 @@ export default function StrategyEditor({
   const [isCreating, setIsCreating] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [strategyType, setStrategyType] = useState("");
+  const [registryTypes, setRegistryTypes] = useState<string[]>([]);
   const [isTriggeringEmergency, setIsTriggeringEmergency] = useState(false);
   const loadedStrategyId = useRef<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadRegistryTypes = async (): Promise<void> => {
+      try {
+        const res = await fetch("/api/strategies/templates");
+        if (!res.ok || cancelled) return;
+        const body: unknown = await res.json();
+        if (!cancelled) setRegistryTypes(registryTypesFrom(body));
+      } catch {
+        if (!cancelled) setRegistryTypes([]);
+      }
+    };
+    void loadRegistryTypes();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [emergencyFeedback, setEmergencyFeedback] = useState<string | null>(null);
 
   // Manifest modal state
@@ -291,6 +333,7 @@ export default function StrategyEditor({
     setHardStopEnabled(selectedStrategy.hardStopEnabled !== undefined ? selectedStrategy.hardStopEnabled : Boolean(selectedStrategy.parameters?.globalHardStopEnabled ?? true));
     setHardStopPercent(selectedStrategy.hardStopPercent !== undefined ? selectedStrategy.hardStopPercent : Number(selectedStrategy.parameters?.globalHardStopPercent ?? 5.0));
     setParamsStr(JSON.stringify(selectedStrategy.parameters, null, 2));
+    setStrategyType(selectedStrategy.strategyType ?? "");
     setCode((current) => {
       const incoming = selectedStrategy.code ?? "";
       if (!idChanged && isRegistryTemplateCode(incoming) && current !== incoming) {
@@ -390,9 +433,15 @@ export default function StrategyEditor({
       parsedParams.globalHardStopEnabled = hardStopEnabled;
       parsedParams.globalHardStopPercent = hardStopPercent;
 
+      if (!registryTypes.includes(strategyType)) {
+        setSaveError("Select a registry strategy type before deploying. The request was not sent.");
+        return;
+      }
+
       await onCreateStrategy({
         name: name || "New Trading Strategy",
         description: description || "Headless custom trading script.",
+        strategyType,
         assetPair,
         interval,
         executionMode,
@@ -445,6 +494,10 @@ if (diff > parameters.threshold) {
   executeOrder('sell', parameters.tradeAmount);
 }`);
     }
+    const mappedType = BOILERPLATE_REGISTRY_TYPE[type];
+    if (mappedType && registryTypes.includes(mappedType)) {
+      setStrategyType(mappedType);
+    }
   };
 
   return (
@@ -491,10 +544,11 @@ if (diff > parameters.threshold) {
             <button
               onClick={() => {
                 setIsCreating(true);
+                setStrategyType("");
                 setName("");
                 setDescription("");
                 setAssetPair("BTC/USD");
-                setIntervalVal(10);
+                setIntervalVal(15);
                 setParamsStr("{\n  \"threshold\": 1.0\n}");
                 setCode(`// Write custom trading logic using standard hooks\n// available parameters:\n// 'currentPrice', 'prices', 'parameters', 'executeOrder(type, amount)'\n\nif (currentPrice < parameters.threshold) {\n  executeOrder('buy', 0.1);\n}`);
               }}
@@ -1020,6 +1074,20 @@ if (diff > parameters.threshold) {
 
           {isCreating && (
             <div className="border border-zinc-800 p-3 rounded bg-zinc-950 space-y-2">
+              <label className="block text-[10px] font-mono text-zinc-500 uppercase" htmlFor="registry-strategy-type">
+                Registry strategy type
+              </label>
+              <select
+                id="registry-strategy-type"
+                value={strategyType}
+                onChange={(event) => setStrategyType(event.target.value)}
+                className="w-full bg-zinc-900 border border-zinc-800 rounded px-2 py-1.5 text-xs font-mono text-white focus:border-emerald-800 focus:outline-none"
+              >
+                <option value="">Select a registry type</option>
+                {registryTypes.map((kind) => (
+                  <option key={kind} value={kind}>{kind}</option>
+                ))}
+              </select>
               <span className="block text-[10px] font-mono text-zinc-500 uppercase">Load Prebuilt Base Boilerplate</span>
               <div className="grid grid-cols-2 gap-2">
                 <button
