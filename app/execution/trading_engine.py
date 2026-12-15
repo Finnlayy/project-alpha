@@ -357,14 +357,29 @@ class TradingEngine:
         return []
 
     def _mark(self, rt: InstanceRuntime, candles: List[Dict[str, Any]]) -> Optional[float]:
-        # live WS mark first
-        if self._ws_service:
-            m = self._ws_service.get_mark_price(rt.spec["symbol"])
-            if m:
-                return m
-        if candles:
-            return candles[-1]["close"]
-        return None
+        """Price the fill and the stop/target are judged against.
+
+        Live mode keeps the websocket tick, then the last bar. Paper mode uses
+        that tick only while the bar the strategy just scored is still the
+        current interval. Stop and take-profit are computed from that bar's
+        close; filling a historical or fixture bar at today's tick puts the
+        target on the wrong side of the entry.
+        """
+        ws_mark = self._ws_service.get_mark_price(rt.spec["symbol"]) if self._ws_service else None
+        close = float(candles[-1]["close"]) if candles else None
+        if rt.spec.get("mode") == "live":
+            return ws_mark or close
+        if close is None:
+            return ws_mark
+        if not ws_mark:
+            return close
+        interval_s = max(60, int(rt.spec.get("interval_min") or 1) * 60)
+        bar_time = int(candles[-1].get("time") or 0)
+        # bar open-time is current if now is within this interval or the one
+        # that just closed (the last printed bar, before the next one exists)
+        if bar_time > 0 and (time.time() - bar_time) <= 2 * interval_s:
+            return ws_mark
+        return close
 
     def _tick(self, rt: InstanceRuntime) -> None:
         spec = rt.spec
@@ -378,7 +393,6 @@ class TradingEngine:
             self._emit_blocked(rt, f"waiting for data ({len(candles)} bars, needs {max(60, rt.strategy.min_bars)})")
             return
         rt.waiting = False
-        rt._blocked_reason = None
 
         mark = self._mark(rt, candles)
         if not mark:
@@ -412,6 +426,12 @@ class TradingEngine:
             elif abs(target) >= 0.05 and (target > 0) != is_long:
                 self._close_position(rt, "SIGNAL_REVERSAL", force=True)
                 self._open_position(rt, target, decision, mark, candles)
+
+        # A fill, or a bar with nothing to enter, ends the idle state so the
+        # next distinct rejection is announced again. A repeated rejection
+        # leaves _blocked_reason set and _emit_blocked stays quiet.
+        if rt.position is not None or abs(target) < 0.05:
+            rt._blocked_reason = None
 
     def _emit_blocked(self, rt: InstanceRuntime, reason: str) -> None:
         """Say why a worker is idle — once per distinct reason, not every tick."""
@@ -482,11 +502,14 @@ class TradingEngine:
             risk_fraction_per_trade=abs(target),
         )
         if not sizing.is_safe:
-            rt.last_error = f"sizing rejected: {sizing.rejection_reason}"
-            self.bus.emit("warn", "LeverageEngine", f"{iid}: {sizing.rejection_reason}", iid)
+            reason = sizing.rejection_reason or "sizing rejected"
+            rt.last_error = f"sizing rejected: {reason}"
+            self.bus.emit("warn", "LeverageEngine", f"{iid}: {reason}", iid)
+            self._emit_blocked(rt, f"signal rejected ({reason})")
             return
         if sizing.quantity_contracts <= 0:
             rt.last_error = "sizing produced zero quantity"
+            self._emit_blocked(rt, "signal rejected (sizing produced zero quantity)")
             return
 
         slip = 2.0 / 10_000.0

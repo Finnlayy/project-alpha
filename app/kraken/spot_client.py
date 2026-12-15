@@ -86,6 +86,10 @@ class KrakenSpotClient:
         private: bool = False,
     ) -> Dict[str, Any]:
         headers: Dict[str, str] = {}
+        # Read the configured host on every call. The default is the public
+        # Kraken host; a deployment can point KRAKEN_SPOT_REST_URL elsewhere
+        # without rebuilding the client.
+        self.base = (self.settings.spot_rest or "https://api.kraken.com").rstrip("/")
         url = self.base + api_path
         data: Optional[str] = None
 
