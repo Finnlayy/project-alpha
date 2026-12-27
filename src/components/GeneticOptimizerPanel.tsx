@@ -114,10 +114,10 @@ function withInSampleFields(row: Record<string, unknown>, rank: number): Genetic
   return {
     ...(row as unknown as GeneticIndividual),
     id,
-    genes: (isRecord(row.genes) ? row.genes : {}) as GeneticIndividual["genes"],
+    genes: (isRecord(row.genes) ? row.genes : {}) as unknown as GeneticIndividual["genes"],
     rank: givenRank === null ? rank : givenRank,
-    inSampleSummary: summary as GeneticIndividual["inSampleSummary"],
-    outOfSampleSummary: (isRecord(row.outOfSampleSummary) ? row.outOfSampleSummary : null) as GeneticIndividual["outOfSampleSummary"],
+    inSampleSummary: summary as unknown as GeneticIndividual["inSampleSummary"],
+    outOfSampleSummary: (isRecord(row.outOfSampleSummary) ? row.outOfSampleSummary : null) as unknown as GeneticIndividual["outOfSampleSummary"],
     overallReturn: (finiteNumber(row.overallReturn) ?? summaryMetric(summary, "totalReturnPercent")) as GeneticIndividual["overallReturn"],
     sharpeRatio: (finiteNumber(row.sharpeRatio) ?? summaryMetric(summary, "sharpeRatio")) as GeneticIndividual["sharpeRatio"],
     overallDrawdown: (finiteNumber(row.overallDrawdown) ?? summaryMetric(summary, "maxDrawdownPercent")) as GeneticIndividual["overallDrawdown"],
@@ -391,18 +391,6 @@ export function GeneticOptimizerPanel({
     setOptimizationResult(null);
     setSelectedIndividual(null);
 
-    // Simulated progress animation ticks while server runs 50 generations
-    const intervalTick = setInterval(() => {
-      setProgressGen(prev => {
-        const next = prev + 1;
-        if (next <= config.maxGenerations) {
-          setProgressPercent(Math.round((next / config.maxGenerations) * 100));
-          return next;
-        }
-        return prev;
-      });
-    }, 45);
-
     try {
       const res = await fetch("/api/genetic/run", {
         method: "POST",
@@ -425,8 +413,6 @@ export function GeneticOptimizerPanel({
         return;
       }
       const result = payload as GeneticOptimizationResult;
-      setProgressGen(config.maxGenerations);
-      setProgressPercent(100);
       setOptimizationResult(result);
       setSelectedIndividual(result.bestIndividual);
       if (result.counterfactualReplay) {
@@ -437,7 +423,6 @@ export function GeneticOptimizerPanel({
       console.error("Optimization failed:", message);
       setRunRefusal(message);
     } finally {
-      clearInterval(intervalTick);
       setIsRunning(false);
     }
   };

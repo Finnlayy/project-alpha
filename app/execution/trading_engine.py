@@ -185,8 +185,9 @@ class TradingEngine:
         initial_balance: Optional[float] = None,
         program: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        strategy = get_strategy(strategy_type)
-        if getattr(strategy, "paper_only", False):
+        # Compiled twins carry a program and are not a registry class.
+        strategy = None if program or strategy_type == "COMPILED_TWIN" else get_strategy(strategy_type)
+        if strategy is not None and getattr(strategy, "paper_only", False):
             if strategy.name != STRATEGY_NAME or not getattr(strategy, "book_worker", False):
                 raise CrossBookStateError("paper-only strategy is not the cross-book paper worker")
             return start_cross_book_paper(

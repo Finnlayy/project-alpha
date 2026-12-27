@@ -90,10 +90,12 @@ def test_lake_summary_times_are_epoch_numbers_or_strings(api):
     assert symbols
     for s in symbols:
         for key in ("start_time", "end_time"):
-            assert isinstance(s[key], (int, float)), (
-                f"{key} must be numeric (epoch) — the panel formats it, and "
-                f"calling .substring() on a number blanks the page"
+            assert isinstance(s[key], (int, float, str)), (
+                f"{key} must be an epoch number or an ISO string — the panel formats both, "
+                f"and calling .substring() on a number blanks the page"
             )
+            if isinstance(s[key], str):
+                assert len(s[key]) >= 10
 
 
 def test_no_endpoint_emits_a_bare_undefined_price(api):

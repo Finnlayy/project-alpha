@@ -351,10 +351,34 @@ def credentials_status(request: Request):
 
 @router.post("/api/kraken/toggle-mode")
 async def toggle_mode(request: Request):
+    """Switch the execution mode between paper and live.
+
+    Contract: ``{"paperTrading": <bool>}`` — ``false`` means "go live".
+
+    Fail-closed input validation: this is the single most safety-critical
+    endpoint in the system, so an absent, misspelled or non-boolean
+    ``paperTrading`` key is rejected with HTTP 422 *before* anything is
+    mutated. It must never be possible for a malformed request to be answered
+    with ``{"success": true}`` while silently forcing the engine into a mode
+    the operator did not ask for.
+
+    Going live additionally requires a verified passkey session (401) and
+    configured Kraken credentials (412).
+    """
     app = _app(request)
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail="request body must be valid JSON — execution mode unchanged")
     if not isinstance(body, dict) or not isinstance(body.get("paperTrading"), bool):
-        raise HTTPException(status_code=422, detail="body must include boolean paperTrading")
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                'execution mode switch requires an explicit boolean: {"paperTrading": true|false} '
+                "(false = live). Ambiguous or malformed requests are rejected fail-closed — "
+                "the execution mode was NOT changed."
+            ),
+        )
     to_live = body["paperTrading"] is False
     if to_live:
         _require_session(request)  # passkey-gated per blueprint
@@ -1885,40 +1909,58 @@ def logs(request: Request):
     return out
 
 
-def _trade_as_order(t: Dict[str, Any]) -> Dict[str, Any]:
-    """Project a ledger trade onto the `TradeOrder` shape the UI consumes.
+def _trade_to_ui_order(t: Dict[str, Any]) -> Dict[str, Any]:
+    """Project a ledger trade, or an already mapped order, onto the dashboard shape.
 
     `/api/logs` used to return `trades_for(...)` verbatim: snake_case rows with
     entry_price/exit_price and no `price`, `type` or `total`. The client types
     those as TradeOrder and renders `${order.price.toLocaleString()}`, and
-    `${undefined.toLocaleString()}` throws — which, with no error boundary,
-    unmounted the whole React tree the moment the Overview page opened with any
-    trade in the lake. Projecting here keeps one contract for every consumer.
+    `${undefined.toLocaleString()}` throws. Projecting here keeps one contract
+    for every consumer. Rows that already carry price and total are kept.
     """
-    side = (t.get("side") or "long").lower()
-    entry = t.get("entry_price")
-    exit_ = t.get("exit_price")
+    side = str(t.get("type") or t.get("side") or "buy").lower()
+    if side in ("long", "buy"):
+        typ = "buy"
+    elif side in ("short", "sell"):
+        typ = "sell"
+    else:
+        typ = "buy"
+    price = t.get("price")
+    if price in (None, ""):
+        exit_px = t.get("exit_price")
+        price = exit_px if exit_px not in (None, "", 0, 0.0) else t.get("entry_price")
     amount = t.get("amount") or 0.0
-    # An exit is what the ledger actually records: show the closing fill.
-    price = exit_ if exit_ not in (None, 0) else entry
+    total = t.get("total")
+    if total in (None, ""):
+        total = t.get("notional_usd")
+        if total in (None, ""):
+            total = (price or 0.0) * (amount or 0.0)
+    pnl = t.get("pnl")
+    if pnl is None:
+        pnl = t.get("net_pnl")
     return {
         "id": t.get("id"),
-        "strategyId": t.get("instance_id"),
-        "strategyName": t.get("strategy_id"),
-        "timestamp": t.get("exit_time") or t.get("entry_time"),
-        "type": "buy" if side in ("long", "buy") else "sell",
-        "side": side,
+        "strategyId": t.get("strategyId") or t.get("instance_id") or t.get("strategy_id") or "",
+        "strategyName": t.get("strategyName") or t.get("strategy_id") or "",
+        "timestamp": t.get("timestamp") or t.get("exit_time") or t.get("entry_time") or "",
+        "type": typ,
+        "side": t.get("side") or side,
         "price": price,
-        "entryPrice": entry,
-        "exitPrice": exit_,
+        "entryPrice": t.get("entry_price"),
+        "exitPrice": t.get("exit_price"),
         "amount": amount,
-        "total": t.get("notional_usd") or (price or 0.0) * (amount or 0.0),
+        "total": total,
         "pair": t.get("pair"),
-        "status": "filled",
-        "executionMode": t.get("mode"),
-        "pnl": t.get("net_pnl"),
+        "status": t.get("status") or "filled",
+        "executionMode": t.get("executionMode") or t.get("mode"),
+        "pnl": pnl,
         "rMultiple": t.get("r_multiple"),
     }
+
+
+def _trade_as_order(t: Dict[str, Any]) -> Dict[str, Any]:
+    """Project a ledger trade onto the `TradeOrder` shape the UI consumes."""
+    return _trade_to_ui_order(t)
 
 
 def _strategy_pnl(app: AppState) -> List[Dict[str, Any]]:
@@ -2031,7 +2073,7 @@ def _strategy_queue_row(i: Dict[str, Any], trades: List[Dict[str, Any]]) -> Dict
         "avgTradeReturn": m["expectancyUSD"],
         "bestTrade": round(max(net), 2) if net else 0.0,
         "worstTrade": round(min(net), 2) if net else 0.0,
-        "trades": mine[-50:][::-1],
+        "trades": [_trade_as_order(t) for t in mine[-50:][::-1]],
     }
 
 

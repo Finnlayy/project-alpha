@@ -10,7 +10,8 @@
     "dev": "tsx watch src/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test src/prompts.test.ts",
-    "inspect": "npx @modelcontextprotocol/inspector tsx src/index.ts"
+    "inspect": "npx @modelcontextprotocol/inspector tsx src/index.ts",
+    "verify:resources": "node scripts/verify-resources.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.0.0",
