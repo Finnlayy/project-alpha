@@ -209,6 +209,8 @@ def test_lake_candle_roundtrip(lake):
     # upsert idempotent
     lake.upsert_candles("BTC/USD", 15, rows[:5])
     assert len(lake.fetch_candles("BTC/USD", 15)) == 50
+    lake.upsert_candles("BTC/USD", 15, [{**rows[0], "close": 9.5}])
+    assert lake.fetch_candles("BTC/USD", 15)[0]["close"] == 9.5
     # limit respected
     assert len(lake.fetch_candles("BTC/USD", 15, limit=7)) == 7
 

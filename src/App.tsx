@@ -118,7 +118,7 @@ export default function App() {
       if (pollingRef.current) return;
       pollingRef.current = true;
       try {
-        const data = await safeFetchJson<DashboardSnapshotResponse>("/api/dashboard/snapshot", undefined, 8000);
+        const data = await safeFetchJson<DashboardSnapshotResponse>("/api/dashboard/snapshot", undefined, 20000);
         const ok = Boolean(data?.init && data.status && data.activity && data.queues && Array.isArray(data.market));
         setRefreshFailed(!ok);
         if (data) {

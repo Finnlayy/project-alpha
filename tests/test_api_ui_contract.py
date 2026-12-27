@@ -98,6 +98,23 @@ def test_lake_summary_times_are_epoch_numbers_or_strings(api):
                 assert len(s[key]) >= 10
 
 
+def test_lake_query_rows_include_symbol_and_iso_timestamp(api):
+    """The query table reads symbol and timestamp; raw epoch `time` alone left both blank."""
+    client, state = api
+    interval = state.settings.default_interval
+    state.lake.upsert_candles("BTC/USD", interval, [
+        {"time": 1_700_000_000 + i * interval * 60, "open": 25000.0, "high": 25100.0,
+         "low": 24900.0, "close": 25050.0, "volume": 1.0} for i in range(5)
+    ])
+    payload = client.get("/api/lake/query?symbol=BTC/USD&limit=5").json()
+    assert payload["empty"] is False
+    assert payload["records"]
+    for row in payload["records"]:
+        assert row["symbol"] == "BTC/USD"
+        assert isinstance(row["timestamp"], str) and row["timestamp"].endswith("Z")
+        assert isinstance(row["time"], (int, float))
+
+
 def test_no_endpoint_emits_a_bare_undefined_price(api):
     """Regression guard: every trade-shaped payload agrees on its price field."""
     client, state = api

@@ -89,7 +89,10 @@ export const DataLakePanel: React.FC<DataLakePanelProps> = ({
   const fetchSummary = async () => {
     setLoading(true);
     try {
-      const data = await safeFetchJson<any>("/api/lake/summary", undefined, 4000);
+      let data = await safeFetchJson<any>("/api/lake/summary", undefined, 15000);
+      if (!data) {
+        data = await safeFetchJson<any>("/api/lake/summary", undefined, 15000);
+      }
       if (data) {
         setSummary(data);
       }
@@ -287,11 +290,13 @@ export const DataLakePanel: React.FC<DataLakePanelProps> = ({
             <Database className="w-3.5 h-3.5 text-emerald-400" />
           </span>
           <span className="text-xl font-bold font-mono text-white block mt-1">
-            {typeof summary?.total_rows === 'number'
-              ? summary.total_rows.toLocaleString()
-              : typeof summary?.totalRows === 'number'
-                ? summary.totalRows.toLocaleString()
-                : "8,520,000"}
+            {typeof summary?.totalCandles === 'number'
+              ? summary.totalCandles.toLocaleString()
+              : typeof summary?.total_rows === 'number'
+                ? summary.total_rows.toLocaleString()
+                : typeof summary?.totalRows === 'number'
+                  ? summary.totalRows.toLocaleString()
+                  : "—"}
           </span>
           <span className="text-[10px] font-mono text-emerald-400 mt-1 block">
             Schema: timestamp_ns (UTC)
@@ -308,10 +313,14 @@ export const DataLakePanel: React.FC<DataLakePanelProps> = ({
               ? `${summary.total_size_mb} MB`
               : summary?.totalSizeBytes
                 ? `${(summary.totalSizeBytes / 1024 / 1024).toFixed(1)} MB`
-                : "408.2 MB"}
+                : "—"}
           </span>
           <span className="text-[10px] font-mono text-cyan-400 mt-1 block">
-            {summary?.total_files || 1} partition file(s)
+            {typeof summary?.totalParquetFiles === 'number'
+              ? `${summary.totalParquetFiles} partition file(s)`
+              : typeof summary?.total_files === 'number'
+                ? `${summary.total_files} partition file(s)`
+                : "partition count unknown"}
           </span>
         </div>
 
@@ -450,7 +459,7 @@ export const DataLakePanel: React.FC<DataLakePanelProps> = ({
 
                     return (
                       <div
-                        key={symbolName || idx}
+                        key={`${symbolName}-${typeof sym === 'object' && sym?.intervalMin != null ? sym.intervalMin : idx}`}
                         className="bg-zinc-950/80 border border-zinc-800/80 p-3 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs font-mono"
                       >
                         <div className="space-y-1">
@@ -619,7 +628,7 @@ export const DataLakePanel: React.FC<DataLakePanelProps> = ({
                   <ComposedChart data={queryResult.records}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#27272a" />
                     <XAxis
-                      dataKey="timestamp"
+                      dataKey="time"
                       stroke="#71717a"
                       fontSize={9}
                       tickFormatter={(v) => {
@@ -660,8 +669,8 @@ export const DataLakePanel: React.FC<DataLakePanelProps> = ({
                 {queryResult?.records && queryResult.records.length > 0 ? (
                   queryResult.records.map((r: any, i: number) => (
                     <tr key={i} className="hover:bg-zinc-850/50">
-                      <td className="p-2 text-zinc-300">{formatLakeTime(r.timestamp)}</td>
-                      <td className="p-2 font-bold text-emerald-400">{r.symbol}</td>
+                      <td className="p-2 text-zinc-300">{formatLakeTime(r.timestamp ?? r.time)}</td>
+                      <td className="p-2 font-bold text-emerald-400">{r.symbol || queryResult.symbol || selectedSymbol}</td>
                       <td className="p-2 text-zinc-300">{r.open?.toFixed(2)}</td>
                       <td className="p-2 text-emerald-300">{r.high?.toFixed(2)}</td>
                       <td className="p-2 text-rose-300">{r.low?.toFixed(2)}</td>
@@ -851,7 +860,7 @@ export const DataLakePanel: React.FC<DataLakePanelProps> = ({
                     return (
                       <tr key={i} className="hover:bg-zinc-850/60 transition-colors">
                         <td className="p-2.5 text-zinc-300 whitespace-nowrap">
-                          {typeof r.timestamp === 'string' ? r.timestamp.replace('T', ' ').substring(0, 19) : String(r.timestamp)}
+                          {formatLakeTime(r.timestamp ?? r.time)}
                         </td>
                         <td className="p-2.5 font-bold text-white">{r.symbol}</td>
                         <td className="p-2.5">

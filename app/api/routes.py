@@ -3130,12 +3130,23 @@ def lake_query(request: Request, symbol: str = "BTC/USD", limit: int = 100):
     app = _app(request)
     rows = app.lake.fetch_candles(symbol, app.settings.default_interval, limit=limit)
     ordered = rows[-limit:][::-1] if rows else []
+    records = []
+    for row in ordered:
+        item = dict(row)
+        item["symbol"] = symbol
+        raw_time = item.get("timestamp", item.get("time"))
+        if isinstance(raw_time, (int, float)) and raw_time > 0:
+            seconds = raw_time / 1000.0 if raw_time > 1e12 else raw_time
+            item["timestamp"] = datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        elif isinstance(raw_time, str):
+            item["timestamp"] = raw_time
+        records.append(item)
     return {
         "symbol": symbol,
         "interval": app.settings.default_interval,
-        "rows": ordered,
-        "records": ordered,
-        "empty": len(ordered) == 0,
+        "rows": records,
+        "records": records,
+        "empty": len(records) == 0,
     }
 
 

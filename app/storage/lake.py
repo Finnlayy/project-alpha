@@ -304,10 +304,31 @@ class DataLake:
         """rows: {time (epoch s), open, high, low, close, volume}."""
         if not rows:
             return 0
-        data = [(symbol, interval_min, int(r["time"]), float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), float(r.get("volume", 0.0))) for r in rows]
+        table = pa.Table.from_pylist([
+            {
+                "symbol": symbol,
+                "interval_min": int(interval_min),
+                "ts": int(r["time"]),
+                "open": float(r["open"]),
+                "high": float(r["high"]),
+                "low": float(r["low"]),
+                "close": float(r["close"]),
+                "volume": float(r.get("volume", 0.0)),
+            }
+            for r in rows
+        ])
         with self._lock:
-            self._conn.executemany("INSERT OR REPLACE INTO candles VALUES (?,?,?,?,?,?,?,?)", data)
-        return len(data)
+            # A cursor is required: fetchone() elsewhere can leave this connection
+            # with an unfinished result, and register() refuses to run in that state.
+            cur = self._conn.cursor()
+            try:
+                cur.register("_candle_upsert", table)
+                cur.execute(
+                    "INSERT OR REPLACE INTO candles SELECT symbol, interval_min, ts, open, high, low, close, volume FROM _candle_upsert"
+                ).fetchall()
+            finally:
+                cur.close()
+        return len(rows)
 
     def fetch_candles(self, symbol: str, interval_min: int, limit: int = 1000, since_ts: Optional[int] = None) -> List[Dict[str, Any]]:
         q = "SELECT ts, open, high, low, close, volume FROM candles WHERE symbol=? AND interval_min=?"

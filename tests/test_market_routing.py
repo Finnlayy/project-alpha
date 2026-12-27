@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from app.config import Settings
-from app.data.routing import CandleResult, _clean, fetch_candles_cascade
+from app.data.routing import CandleResult, _clean, fetch_candles_cascade, fetch_kraken
 from app.tools.import_ohlc import parse_payload, validate
 
 
@@ -106,3 +106,39 @@ def test_parse_payload_csv():
 def test_parse_payload_rejects_empty_input():
     assert validate(parse_payload("")) == []
     assert validate(parse_payload("garbage")) == []
+
+
+def test_kraken_ohlc_uses_the_spot_pair_name():
+    """BTC/USD must be requested as XBTUSD. XBTCZUSD is rejected by Kraken."""
+    seen = {}
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"error": [], "result": {"XXBTZUSD": [[1700000000, "1", "2", "0.5", "1.5", "1.4", "3", 4]], "last": 1700000000}}
+
+    class _Client:
+        def get(self, url):
+            seen["url"] = url
+            return _Resp()
+
+    rows = fetch_kraken(_Client(), "BTC/USD", 5, 10)
+    assert "pair=XBTUSD" in seen["url"]
+    assert "XBTCZUSD" not in seen["url"]
+    assert rows and rows[0]["close"] == 1.5
+
+
+def test_kraken_ohlc_error_payload_is_a_provider_failure():
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"error": ["EQuery:Unknown asset pair"], "result": {}}
+
+    class _Client:
+        def get(self, url):
+            return _Resp()
+
+    with pytest.raises(RuntimeError, match="Unknown asset pair"):
+        fetch_kraken(_Client(), "BTC/USD", 5, 10)
