@@ -1779,6 +1779,11 @@ async def strategies_update(request: Request, sid: str):
                 rt.spec["code"] = requested_code
             if requested_name is not None:
                 rt.spec["name"] = requested_name
+            if requested_params:
+                raw = rt.spec.get("params") or {}
+                mt = str(raw.get("market_type") or raw.get("marketType") or rt.spec.get("market_type") or "").upper()
+                if mt in ("SPOT", "PERP"):
+                    rt.spec["market_type"] = mt
         stored = app.lake.get_instance(sid)
     if stored is None:
         raise HTTPException(status_code=500, detail="instance disappeared after update")

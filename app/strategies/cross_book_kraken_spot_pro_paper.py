@@ -129,20 +129,35 @@ def _level_price_size(level: Any) -> Tuple[Optional[Decimal], Optional[Decimal]]
     return None, None
 
 
-def executable_top(levels: Any) -> Optional[Tuple[Decimal, Decimal]]:
-    """Best price with a positive size. Zero-size placeholders are not executable."""
+def executable_top(levels: Any, *, side: str) -> Optional[Tuple[Decimal, Decimal]]:
+    """Best executable price with a positive size.
+
+    Bids are the highest price. Asks are the lowest price. The first positive
+    level is not the top: Kraken futures bids arrive worst-first.
+    Zero-size placeholders are not executable.
+    """
+    if side not in ("bid", "ask"):
+        raise ValueError("side must be bid or ask")
     if not isinstance(levels, list):
         return None
+    best_price: Optional[Decimal] = None
+    best_size: Optional[Decimal] = None
     for level in levels:
         price, size = _level_price_size(level)
-        if price is not None and size is not None:
-            return price, size
-    return None
+        if price is None or size is None:
+            continue
+        better = best_price is None or (side == "bid" and price > best_price) or (side == "ask" and price < best_price)
+        if better:
+            best_price = price
+            best_size = size
+    if best_price is None or best_size is None:
+        return None
+    return best_price, best_size
 
 
 def _book_from_levels(bids: Any, asks: Any) -> Optional[ExecutableTop]:
-    bid = executable_top(bids)
-    ask = executable_top(asks)
+    bid = executable_top(bids, side="bid")
+    ask = executable_top(asks, side="ask")
     if bid is None or ask is None:
         return None
     if bid[0] >= ask[0]:

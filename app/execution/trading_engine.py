@@ -55,6 +55,13 @@ MARKET_TYPES = {"SPOT", "PERP"}
 
 class InstanceRuntime:
     def __init__(self, spec: Dict[str, Any]):
+        # market_type is not its own column. The existing PERP/SPOT flag lives on
+        # the instance spec; params_json is the store the strategy API already writes.
+        if spec.get("market_type") not in MARKET_TYPES:
+            raw_params = spec.get("params") or {}
+            mt = str(raw_params.get("market_type") or raw_params.get("marketType") or "").upper()
+            if mt in MARKET_TYPES:
+                spec["market_type"] = mt
         self.spec = spec  # full instance row from the lake
         program = None
         raw_program = spec.get("program_json") or spec.get("program")
@@ -956,6 +963,7 @@ class TradingEngine:
                     "symbol": r.spec["symbol"],
                     "interval_min": r.spec["interval_min"],
                     "mode": r.spec["mode"],
+                    "market_type": r.spec.get("market_type") or "SPOT",
                     "status": r.spec["status"],
                     "params": r.params,
                     "m8_state": r.state.status,
@@ -1009,6 +1017,7 @@ class TradingEngine:
                 "pair": rt.spec["symbol"],
                 "exchange": "Kraken (paper)" if rt.spec["mode"] == "paper" else "Kraken (live)",
                 "mode": rt.spec["mode"],
+                "marketType": rt.spec.get("market_type") or "SPOT",
                 "status": status,
                 "direction": direction,
                 "leverage": float(params.get("leverage") or 1.0),

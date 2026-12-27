@@ -151,8 +151,27 @@ def test_sell_richer_spot_bid_and_buy_cheaper_futures_ask():
 
 
 def test_zero_size_top_is_not_executable_and_missing_size_refuses():
-    assert executable_top([["100", "0", 1], ["99", "2", 1]]) == (Decimal("99"), Decimal("2"))
-    assert executable_top([["100", "0", 1]]) is None
+    assert executable_top([["100", "0", 1], ["99", "2", 1]], side="bid") == (Decimal("99"), Decimal("2"))
+    assert executable_top([["100", "0", 1]], side="ask") is None
+
+
+def test_futures_book_uses_best_bid_and_best_ask_not_the_first_level():
+    # Kraken futures bids arrive worst-first. The first bid is not the hurdle price.
+    book = futures_book_from_orderbook(
+        {
+            "orderBook": {
+                "bids": [[1, 5], [84493, 1]],
+                "asks": [[90000, 2], [84494, 0.4]],
+            },
+            "symbol": "PF_XBTUSD",
+        },
+        "PF_XBTUSD",
+    )
+    assert book is not None
+    assert book.bid == Decimal("84493")
+    assert book.bid_size == Decimal("1")
+    assert book.ask == Decimal("84494")
+    assert book.ask_size == Decimal("0.4")
     decision = evaluate_cross(
         _top("99", "1", "100", "0"),
         _top("110", "1", "111", "1"),
