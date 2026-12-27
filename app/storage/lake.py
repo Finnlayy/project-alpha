@@ -13,12 +13,20 @@ Tables:
   paper_accounts(mode, balance_usd, updated_at)
 
 Everything is real persistence — no in-memory pretend state.
+
+A cross-book flatten records the quantity closed on both legs together. That
+quantity is the full open quantity, or the same shortfall on both legs and
+never more than half the open quantity. The residual open quantity is the
+original open minus those closes. A zero close is not stored. This store does
+not pick a pair, invent a lot step, or send a live order. The paper worker
+flattens only when the open gap is at or under 0.0031.
 """
 from __future__ import annotations
 
 import json
 import threading
 import time
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 
 import duckdb
@@ -136,7 +144,38 @@ CREATE TABLE IF NOT EXISTS agent_instances (
     linked_at BIGINT,
     PRIMARY KEY (agent_id, instance_id)
 );
+CREATE TABLE IF NOT EXISTS effect_dedup (
+    effect_hash VARCHAR PRIMARY KEY,
+    instance_id VARCHAR,
+    symbol VARCHAR,
+    action VARCHAR,
+    payload_json VARCHAR,
+    created_at BIGINT
+);
 """
+
+
+def _decode_effect_payload(payload_json: str) -> Dict[str, Any]:
+    try:
+        payload = json.loads(payload_json)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("corrupt cross-book effect payload") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError("corrupt cross-book effect payload")
+    return payload
+
+
+def _effect_base_qty(payload: Dict[str, Any]) -> Decimal:
+    raw = payload.get("base_qty")
+    if isinstance(raw, bool) or raw is None:
+        raise RuntimeError("cross-book effect base quantity is missing")
+    try:
+        number = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise RuntimeError("cross-book effect base quantity is unreadable") from exc
+    if not number.is_finite() or number <= 0:
+        raise RuntimeError("cross-book effect base quantity is not positive")
+    return number
 
 
 class DataLake:
@@ -854,6 +893,89 @@ class DataLake:
                 [instance_id],
             ).fetchone()
         return self._row_to_agent(row) if row else None
+
+    # ----------------------------------------------------------- effect dedup
+    def effect_exists(self, effect_hash: str) -> bool:
+        with self._lock:
+            return self._effect_exists_locked(effect_hash)
+
+    def _effect_exists_locked(self, effect_hash: str) -> bool:
+        row = self._conn.execute("SELECT 1 FROM effect_dedup WHERE effect_hash=?", [effect_hash]).fetchone()
+        return row is not None
+
+    def claim_effect(self, effect_hash: str, instance_id: str, symbol: str, action: str, payload_json: str) -> bool:
+        """Insert the effect once. False means this exact effect was already claimed."""
+        with self._lock:
+            if self._effect_exists_locked(effect_hash):
+                return False
+            self._conn.execute(
+                "INSERT INTO effect_dedup VALUES (?,?,?,?,?,?)",
+                [effect_hash, instance_id, symbol, action, payload_json, int(time.time() * 1000)],
+            )
+            return True
+
+    def commit_cross_flatten(self, effect_hash: str, instance_id: str, symbol: str, payload_json: str, trade: Dict[str, Any]) -> bool:
+        """Persist the flatten trade and its effect together. False if the effect was already claimed."""
+        with self._lock:
+            if self._effect_exists_locked(effect_hash):
+                return False
+            self.add_trade(trade)
+            self._conn.execute(
+                "INSERT INTO effect_dedup VALUES (?,?,?,?,?,?)",
+                [effect_hash, instance_id, symbol, "flatten", payload_json, int(time.time() * 1000)],
+            )
+            return True
+
+    def unflattened_cross_open(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """The single open cross for a symbol that still has quantity, or None.
+
+        Each flatten base_qty is the quantity closed on both legs. The residual
+        is the open quantity minus the sum of those closes. A flatten that
+        covers the open quantity removes it. One leg is never stored alone.
+        """
+        with self._lock:
+            opens = self._conn.execute(
+                """SELECT effect_hash, instance_id, payload_json, created_at
+                   FROM effect_dedup WHERE symbol=? AND action='open' ORDER BY created_at ASC""",
+                [symbol],
+            ).fetchall()
+            flats = self._conn.execute(
+                "SELECT payload_json FROM effect_dedup WHERE symbol=? AND action='flatten'",
+                [symbol],
+            ).fetchall()
+        closed_by_open: Dict[str, Decimal] = {}
+        for (payload_json,) in flats:
+            payload = _decode_effect_payload(payload_json)
+            opened = payload.get("opens_effect_hash")
+            if not isinstance(opened, str) or not opened:
+                raise RuntimeError(f"flatten effect for {symbol} does not name its open; entry refused")
+            closed_by_open[opened] = closed_by_open.get(opened, Decimal("0")) + _effect_base_qty(payload)
+        live = []
+        for effect_hash, instance_id, payload_json, created_at in opens:
+            payload = _decode_effect_payload(payload_json)
+            original = _effect_base_qty(payload)
+            closed = closed_by_open.get(effect_hash, Decimal("0"))
+            if closed < 0 or closed > original:
+                raise RuntimeError(f"flatten quantity exceeds open quantity for {symbol}; entry refused")
+            if closed == original:
+                continue
+            remaining = original - closed
+            if remaining <= 0:
+                raise RuntimeError(f"flatten residual for {symbol} is not positive; entry refused")
+            live.append(
+                {
+                    "effect_hash": effect_hash,
+                    "instance_id": instance_id,
+                    "payload": payload,
+                    "created_at": int(created_at or 0),
+                    "remaining_base_qty": format(remaining, "f"),
+                }
+            )
+        if len(live) > 1:
+            raise RuntimeError(f"multiple unflattened paper crosses for {symbol}; entry refused")
+        if not live:
+            return None
+        return live[0]
 
     # ------------------------------------------------------------------ summary
     def summary(self) -> Dict[str, Any]:

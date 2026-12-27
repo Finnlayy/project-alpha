@@ -31,6 +31,7 @@ from app.quant.regime import classify_regime
 from app.quant.sentiment import sentiment_from_market_data
 from app.agents.rules import validate_program
 from app.data.routing import KRAKEN_INTERVALS
+from app.strategies.cross_book_kraken_spot_pro_paper import CrossBookStateError, LiveCreateRefused
 from app.strategies.registry import REGISTRY, describe_strategy_code, get_strategy
 
 router = APIRouter()
@@ -1461,20 +1462,44 @@ async def strategies_create(request: Request):
         strategy_type = "EMA_TREND_RSI"
     if strategy_type not in REGISTRY:
         raise HTTPException(status_code=422, detail=f"unknown strategyType '{strategy_type}'. Known: {sorted(REGISTRY)}")
-    symbol = _parse_asset_pair(body.get("assetPair") or body.get("pair") or "BTC/USD")
+    strategy = get_strategy(strategy_type)
+    raw_mode = body.get("executionMode", body.get("mode", None))
+    if raw_mode is None or raw_mode == "":
+        requested = "paper"
+    else:
+        requested = str(raw_mode).strip().lower()
+    if getattr(strategy, "paper_only", False):
+        if requested != "paper":
+            raise HTTPException(
+                status_code=422,
+                detail="CROSS_BOOK_KRAKEN_SPOT_PRO_PAPER refuses live create",
+            )
+        explicit_symbol = body.get("assetPair") or body.get("pair") or body.get("symbol")
+        if not explicit_symbol:
+            raise HTTPException(status_code=422, detail="symbol parameter is required")
+        symbol = str(explicit_symbol)
+    else:
+        symbol = _parse_asset_pair(body.get("assetPair") or body.get("pair") or "BTC/USD")
     interval_raw = body.get("interval")
     if interval_raw in (None, ""):
         interval_min = int(app.settings.default_interval)
     else:
         interval_min = _parse_interval_min(interval_raw)
-    row = app.engine.start_instance(
-        strategy_type=strategy_type,
-        name=body.get("name") or f"{strategy_type} on {symbol}",
-        symbol=symbol,
-        interval_min=interval_min,
-        params=body.get("parameters") or body.get("params") or {},
-        mode="paper" if body.get("executionMode") in (None, "paper") else "paper",  # UI creation always starts paper
-    )
+    try:
+        row = app.engine.start_instance(
+            strategy_type=strategy_type,
+            name=body.get("name") or f"{strategy_type} on {symbol}",
+            symbol=symbol,
+            interval_min=interval_min,
+            params=body.get("parameters") or body.get("params") or {},
+            mode="paper",  # UI creation always starts paper
+        )
+    except LiveCreateRefused as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except CrossBookStateError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     stored = _persist_strategy_text(app, row["id"], code, description)
     return _instance_to_strategy_view(stored)
 
@@ -1722,6 +1747,8 @@ async def strategies_update(request: Request, sid: str):
         if requested_mode is not None and requested_mode != fresh.get("mode"):
             # Queue switch only while the worker is NOT running (mode is load-bearing
             # for sizing/fees/live routing — hot-switching would corrupt PnL).
+            if requested_mode == "live" and getattr(get_strategy(fresh["strategy_type"]), "paper_only", False):
+                raise HTTPException(status_code=422, detail="CROSS_BOOK_KRAKEN_SPOT_PRO_PAPER refuses live create")
             if fresh.get("status") == "active":
                 raise HTTPException(status_code=409, detail="stop the instance before switching execution queues (paper<->live)")
             changes["mode"] = requested_mode
