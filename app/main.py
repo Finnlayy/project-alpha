@@ -70,6 +70,20 @@ def live_show(request: Request):
     return show.snapshot
 
 
+@app.get("/api/show/storytime")
+def storytime_journal(request: Request, week: str | None = None):
+    """Current or explicitly requested ISO-week journal; only recorded events are returned."""
+    show = getattr(request.app.state, "show", None)
+    if show is None or getattr(show, "journal", None) is None:
+        raise HTTPException(503, "Storytime journal unavailable")
+    if week is not None and not __import__("re").fullmatch(r"\d{4}-W(?:0[1-9]|[1-4]\d|5[0-3])", week):
+        raise HTTPException(400, "week must use ISO format YYYY-Www")
+    target_week = week or __import__("app.arena.storytime", fromlist=["iso_week"]).iso_week()
+    return {"isoWeek": target_week, "entries": show.journal.entries(target_week),
+            "schedule": {"startHourUtc": show.storytime.start_hour, "endHourUtc": show.storytime.end_hour,
+                         "intervalSeconds": show.storytime.interval_seconds}}
+
+
 @app.get("/api/health")
 def health(request: Request):
     state: AppState = request.app.state.alpha
