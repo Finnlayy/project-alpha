@@ -134,8 +134,9 @@ class AcademyScheduler:
 
 
 class LiveShow:
-    def __init__(self, state, academy):
+    def __init__(self, state, academy, storytime=None, journal=None):
         self.state, self.academy = state, academy
+        self.storytime, self.journal = storytime, journal
         self.open = {}
         self.closed = set()
         self.started = int(time.time() * 1000)
@@ -143,7 +144,8 @@ class LiveShow:
         self.inbox = deque(maxlen=8)
         self.seq = time.time_ns() // 10_000
         self.warned = set()
-        self.snapshot = dict(positions=[], events=[], dialogue=[], lessons=[], candles=[], chartAsset=None, chartInterval=5)
+        self.latest_storytime = None
+        self.snapshot = dict(positions=[], events=[], dialogue=[], lessons=[], candles=[], chartAsset=None, chartInterval=5, storytime=None)
 
     def say(self, speaker, text, source, state, author=None):
         self.seq += 1
@@ -217,8 +219,26 @@ class LiveShow:
         runtime = self.state.engine.instances.get(next(iter(current.values())).instanceId) if current else None
         interval = int(runtime.spec['interval_min']) if runtime else 5
         candles = self.state.lake.show_candles(asset, interval)
+        lessons = self.academy.recent()
+        if self.journal:
+            # Journal directly from the same bounded closed-trade observations already
+            # fetched by the show observer; never scan the execution ledger or block it.
+            for trade in closed:
+                self.journal.record_trade(trade, persona(trade.get('instance_id') or ''))
+            for line in self.lines:
+                self.journal.record_dialogue(line, line.get('speaker'))
+            for item in lessons:
+                self.journal.record_academy(item)
+        storytime_event = self.storytime.tick(lambda event: self.state.bus.emit(
+            'info', 'SundayStorytime', f"{event['agentId']} · {event['isoWeek']}")) if self.storytime else None
+        if storytime_event:
+            self.latest_storytime = storytime_event
+            self.say(storytime_event['agentId'], storytime_event['monologue'], 'storytime', 'SIGNATURE_FLEX')
+            self.say(storytime_event['inquisitorId'], storytime_event['verdict'], 'storytime', 'CHALLENGE_ATTACK')
+            events.append({k: v for k, v in storytime_event.items() if k != 'entry'})
         self.snapshot = dict(positions=[asdict(t) for t in current.values()], events=events,
-                             dialogue=list(self.lines), lessons=self.academy.recent(), candles=candles, chartAsset=asset, chartInterval=interval)
+                             dialogue=list(self.lines), lessons=lessons, candles=candles, chartAsset=asset, chartInterval=interval,
+                             storytime=self.latest_storytime)
 
     async def run(self, stop):
         while not stop.is_set():
@@ -234,5 +254,8 @@ class LiveShow:
 
 def setup(state):
     path = Path(state.settings.db_path)
+    from app.arena.storytime import AgentWeeklyJournalStore, SundayStorytimeScheduler
+    journal = AgentWeeklyJournalStore(path.with_name('agent-weekly-journal.sqlite3'))
+    scheduler = SundayStorytimeScheduler(journal)
     return LiveShow(state, AcademyScheduler(path.with_name('show-academy.sqlite3'),
-                                           max(1, int(os.getenv('ALPHA_SHOW_ACADEMY_SECONDS', '1800')))))
+                                           max(1, int(os.getenv('ALPHA_SHOW_ACADEMY_SECONDS', '1800')))), scheduler, journal)

@@ -478,7 +478,7 @@ class DataLake:
 
     def show_closed(self, since_ms: int, pending: list[str]) -> list[dict]:
         """Bounded recent paper closes and exact Academy outcome matches."""
-        fields = ("id", "instance_id", "pair", "side", "entry_price", "net_pnl", "exit_reason", "ts_close")
+        fields = ("id", "instance_id", "pair", "side", "entry_price", "exit_price", "net_pnl", "exit_reason", "ts_open", "ts_close")
         projection = ", ".join(fields)
         with self._lock:
             rows = self._conn.execute(
