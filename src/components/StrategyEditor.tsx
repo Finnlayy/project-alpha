@@ -1,3 +1,4 @@
+// Create sends a selected registry strategy type. Pair changes on a live worker are refused by the API.
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import { 
   Code, Settings, Play, Square, Save, Trash2, Plus, 
@@ -8,6 +9,38 @@ import {
 import { TradingStrategy, StrategyManifest, KrakenSymbolInfo } from "../types";
 import KrakenSymbolModal from "./KrakenSymbolModal";
 import { StrategyQueueConfirmModal } from "./StrategyQueueConfirmModal";
+
+const REGISTRY_TEMPLATE_MARK = "executed by app/strategies/registry.py";
+// Local boilerplates are not registry types. Only the EMA Breakout snippet
+// names an existing registry strategy.
+const BOILERPLATE_REGISTRY_TYPE: Record<string, string> = {
+  breakout: "EMA_TREND_RSI",
+};
+
+type RegistryTemplateResponse = {
+  templates?: Array<{ strategyType?: unknown }>;
+};
+
+function isRegistryTemplateCode(source: string): boolean {
+  return source.includes(REGISTRY_TEMPLATE_MARK);
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function registryTypesFrom(body: unknown): string[] {
+  if (body === null || typeof body !== "object") return [];
+  const templates = (body as RegistryTemplateResponse).templates;
+  if (!Array.isArray(templates)) return [];
+  const types: string[] = [];
+  for (const item of templates) {
+    if (item && typeof item.strategyType === "string" && item.strategyType.length > 0 && !types.includes(item.strategyType)) {
+      types.push(item.strategyType);
+    }
+  }
+  return types;
+}
 
 const KRAKEN_OFFICIAL_TIMEFRAMES = [
   { value: 1, label: "1m (1 Minute)", ohlc: "Kraken OHLC 1m" },
@@ -57,7 +90,29 @@ export default function StrategyEditor({
   const [paramsStr, setParamsStr] = useState("{}");
   const [isCreating, setIsCreating] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [strategyType, setStrategyType] = useState("");
+  const [registryTypes, setRegistryTypes] = useState<string[]>([]);
   const [isTriggeringEmergency, setIsTriggeringEmergency] = useState(false);
+  const loadedStrategyId = useRef<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadRegistryTypes = async (): Promise<void> => {
+      try {
+        const res = await fetch("/api/strategies/templates");
+        if (!res.ok || cancelled) return;
+        const body: unknown = await res.json();
+        if (!cancelled) setRegistryTypes(registryTypesFrom(body));
+      } catch {
+        if (!cancelled) setRegistryTypes([]);
+      }
+    };
+    void loadRegistryTypes();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [emergencyFeedback, setEmergencyFeedback] = useState<string | null>(null);
 
   // Manifest modal state
@@ -101,7 +156,7 @@ export default function StrategyEditor({
       });
       setIsQueueConfirmOpen(false);
     } catch (err) {
-      console.error("Failed to switch strategy queue:", err);
+      setSaveError(errorText(err));
     } finally {
       setIsSwitchingQueue(false);
     }
@@ -261,19 +316,31 @@ export default function StrategyEditor({
     setTimeout(() => setCopied(false), 2000);
   };
 
-  // Synchronize inputs when selected strategy changes
+  // Load the server record when the selection changes. A registry template must
+  // not replace code the user already has open for this same strategy.
   useEffect(() => {
-    if (selectedStrategy && !isCreating) {
-      setCode(selectedStrategy.code);
-      setName(selectedStrategy.name);
-      setDescription(selectedStrategy.description);
-      setAssetPair(selectedStrategy.assetPair);
-      setIntervalVal(selectedStrategy.interval);
-      setExecutionMode(selectedStrategy.executionMode || 'paper');
-      setHardStopEnabled(selectedStrategy.hardStopEnabled !== undefined ? selectedStrategy.hardStopEnabled : Boolean(selectedStrategy.parameters?.globalHardStopEnabled ?? true));
-      setHardStopPercent(selectedStrategy.hardStopPercent !== undefined ? selectedStrategy.hardStopPercent : Number(selectedStrategy.parameters?.globalHardStopPercent ?? 5.0));
-      setParamsStr(JSON.stringify(selectedStrategy.parameters, null, 2));
+    if (isCreating || !selectedStrategy) {
+      loadedStrategyId.current = null;
+      return;
     }
+    const idChanged = loadedStrategyId.current !== selectedStrategy.id;
+    loadedStrategyId.current = selectedStrategy.id;
+    setName(selectedStrategy.name);
+    setDescription(selectedStrategy.description);
+    setAssetPair(selectedStrategy.assetPair);
+    setIntervalVal(selectedStrategy.interval);
+    setExecutionMode(selectedStrategy.executionMode || 'paper');
+    setHardStopEnabled(selectedStrategy.hardStopEnabled !== undefined ? selectedStrategy.hardStopEnabled : Boolean(selectedStrategy.parameters?.globalHardStopEnabled ?? true));
+    setHardStopPercent(selectedStrategy.hardStopPercent !== undefined ? selectedStrategy.hardStopPercent : Number(selectedStrategy.parameters?.globalHardStopPercent ?? 5.0));
+    setParamsStr(JSON.stringify(selectedStrategy.parameters, null, 2));
+    setStrategyType(selectedStrategy.strategyType ?? "");
+    setCode((current) => {
+      const incoming = selectedStrategy.code ?? "";
+      if (!idChanged && isRegistryTemplateCode(incoming) && current !== incoming) {
+        return current;
+      }
+      return incoming;
+    });
   }, [selectedStrategy, isCreating]);
 
   const handleTriggerEmergencyStop = async () => {
@@ -310,18 +377,23 @@ export default function StrategyEditor({
   const handleSave = async () => {
     if (!selectedStrategy) return;
     setIsSaving(true);
+    setSaveError(null);
     try {
-      let parsedParams = {};
+      let parsedParams: Record<string, unknown> = {};
       try {
-        parsedParams = JSON.parse(paramsStr);
-      } catch (err) {
+        const parsed: unknown = JSON.parse(paramsStr);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          alert("Parameters must be valid JSON object.");
+          return;
+        }
+        parsedParams = parsed as Record<string, unknown>;
+      } catch {
         alert("Parameters must be valid JSON object.");
-        setIsSaving(false);
         return;
       }
 
-      (parsedParams as any).globalHardStopEnabled = hardStopEnabled;
-      (parsedParams as any).globalHardStopPercent = hardStopPercent;
+      parsedParams.globalHardStopEnabled = hardStopEnabled;
+      parsedParams.globalHardStopPercent = hardStopPercent;
 
       await onUpdateStrategy(selectedStrategy.id, {
         code,
@@ -332,8 +404,10 @@ export default function StrategyEditor({
         executionMode,
         hardStopEnabled,
         hardStopPercent,
-        parameters: parsedParams
+        parameters: parsedParams as TradingStrategy["parameters"]
       });
+    } catch (err) {
+      setSaveError(errorText(err));
     } finally {
       setIsSaving(false);
     }
@@ -341,31 +415,44 @@ export default function StrategyEditor({
 
   const handleCreateNew = async () => {
     setIsSaving(true);
+    setSaveError(null);
     try {
-      let parsedParams = {};
+      let parsedParams: Record<string, unknown> = {};
       try {
-        parsedParams = JSON.parse(paramsStr);
-      } catch (err) {
+        const parsed: unknown = JSON.parse(paramsStr);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          alert("Parameters must be valid JSON.");
+          return;
+        }
+        parsedParams = parsed as Record<string, unknown>;
+      } catch {
         alert("Parameters must be valid JSON.");
-        setIsSaving(false);
         return;
       }
 
-      (parsedParams as any).globalHardStopEnabled = hardStopEnabled;
-      (parsedParams as any).globalHardStopPercent = hardStopPercent;
+      parsedParams.globalHardStopEnabled = hardStopEnabled;
+      parsedParams.globalHardStopPercent = hardStopPercent;
+
+      if (!registryTypes.includes(strategyType)) {
+        setSaveError("Select a registry strategy type before deploying. The request was not sent.");
+        return;
+      }
 
       await onCreateStrategy({
         name: name || "New Trading Strategy",
         description: description || "Headless custom trading script.",
+        strategyType,
         assetPair,
         interval,
         executionMode,
         hardStopEnabled,
         hardStopPercent,
-        parameters: parsedParams,
+        parameters: parsedParams as TradingStrategy["parameters"],
         code: code || `// Custom trading script\nif (currentPrice > parameters.threshold) {\n  executeOrder('sell', 0.1);\n}`
       });
       setIsCreating(false);
+    } catch (err) {
+      setSaveError(errorText(err));
     } finally {
       setIsSaving(false);
     }
@@ -406,6 +493,10 @@ if (diff > parameters.threshold) {
 } else if (diff < -parameters.threshold) {
   executeOrder('sell', parameters.tradeAmount);
 }`);
+    }
+    const mappedType = BOILERPLATE_REGISTRY_TYPE[type];
+    if (mappedType && registryTypes.includes(mappedType)) {
+      setStrategyType(mappedType);
     }
   };
 
@@ -453,10 +544,11 @@ if (diff > parameters.threshold) {
             <button
               onClick={() => {
                 setIsCreating(true);
+                setStrategyType("");
                 setName("");
                 setDescription("");
                 setAssetPair("BTC/USD");
-                setIntervalVal(10);
+                setIntervalVal(15);
                 setParamsStr("{\n  \"threshold\": 1.0\n}");
                 setCode(`// Write custom trading logic using standard hooks\n// available parameters:\n// 'currentPrice', 'prices', 'parameters', 'executeOrder(type, amount)'\n\nif (currentPrice < parameters.threshold) {\n  executeOrder('buy', 0.1);\n}`);
               }}
@@ -982,6 +1074,20 @@ if (diff > parameters.threshold) {
 
           {isCreating && (
             <div className="border border-zinc-800 p-3 rounded bg-zinc-950 space-y-2">
+              <label className="block text-[10px] font-mono text-zinc-500 uppercase" htmlFor="registry-strategy-type">
+                Registry strategy type
+              </label>
+              <select
+                id="registry-strategy-type"
+                value={strategyType}
+                onChange={(event) => setStrategyType(event.target.value)}
+                className="w-full bg-zinc-900 border border-zinc-800 rounded px-2 py-1.5 text-xs font-mono text-white focus:border-emerald-800 focus:outline-none"
+              >
+                <option value="">Select a registry type</option>
+                {registryTypes.map((kind) => (
+                  <option key={kind} value={kind}>{kind}</option>
+                ))}
+              </select>
               <span className="block text-[10px] font-mono text-zinc-500 uppercase">Load Prebuilt Base Boilerplate</span>
               <div className="grid grid-cols-2 gap-2">
                 <button
@@ -1088,6 +1194,11 @@ if (diff > parameters.threshold) {
               <span>{isCreating ? "Deploy Worker" : "Commit Changes"}</span>
             </button>
           </div>
+          {saveError && (
+            <div role="alert" className="px-4 py-2 bg-rose-950/80 border-b border-rose-800 text-rose-200 text-xs font-mono whitespace-pre-wrap">
+              {saveError}
+            </div>
+          )}
 
           <div className="flex-1 flex min-h-0">
             {/* Simulated Line numbers */}
