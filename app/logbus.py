@@ -13,13 +13,37 @@ from typing import Any, Callable, Dict, List, Optional
 
 
 class LogBus:
-    def __init__(self, capacity: int = 512):
+    def __init__(self, capacity: int = 512, persist_fn: Optional[Callable[[str, str, str, str], None]] = None):
         self._lock = threading.RLock()
         self._seq = itertools.count(1)
         self._ring: deque = deque(maxlen=capacity)
         self._subs: List[Callable[[str, Any], None]] = []
+        self._persist_fn = persist_fn
         self.capacity = capacity
         self.dropped = 0
+
+    def set_persist_fn(self, fn: Optional[Callable[[str, str, str, str], None]]) -> None:
+        with self._lock:
+            self._persist_fn = fn
+
+    def preload(self, persisted_rows: List[Dict[str, Any]]) -> int:
+        """Seed the in-memory ring from persisted DataLake events on boot."""
+        loaded = 0
+        with self._lock:
+            for row in persisted_rows[-self.capacity :]:
+                level = row.get("level", "info")
+                self._ring.append({
+                    "id": f"EVT-DB-{row.get('id', next(self._seq))}",
+                    "timestamp": int(row.get("ts") or time.time() * 1000),
+                    "level": level,
+                    "module": row.get("module", "System"),
+                    "message": row.get("message", ""),
+                    "strategyId": row.get("strategy_id") or "",
+                    "severity": {"info": "INFO", "warn": "WARN", "error": "ERROR", "trade": "OK"}.get(level, "INFO"),
+                    "persisted": True,
+                })
+                loaded += 1
+        return loaded
 
     def emit(self, level: str, module: str, message: str, strategy_id: str = "") -> Dict[str, Any]:
         event = {
@@ -34,6 +58,12 @@ class LogBus:
         with self._lock:
             self._ring.append(event)
             subs = list(self._subs)
+            persist_fn = self._persist_fn
+        if persist_fn is not None:
+            try:
+                persist_fn(level, module, message, strategy_id)
+            except Exception:
+                pass
         for cb in subs:
             try:
                 cb("event", event)

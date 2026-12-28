@@ -1,4 +1,5 @@
-import { useState, useEffect, useMemo } from "react";
+// Save and create show the HTTP status and error text, then reload the stored strategy instead of the registry template.
+import { useState, useEffect, useMemo, useRef, lazy, Suspense } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { 
   Terminal as TerminalIcon, Cpu, ShieldAlert, BarChart2, Zap, 
@@ -6,32 +7,72 @@ import {
   Code2, Sliders, ArrowRight, Radio, Activity, ExternalLink, ShieldCheck,
   TrendingUp, TrendingDown, DollarSign, BarChart3, History, Dna, Layers,
   Wallet, FileSpreadsheet, Database, Archive, ArchiveRestore, GitCommit, Calculator,
-  Coins, ArrowUpRight, Key, Bot
+  Coins, ArrowUpRight, Key, Bot, Trophy
 } from "lucide-react";
 
-import { TradingStrategy, MarketTicker, ExecutionLog, TradeOrder, RunnerMetrics, StrategyPnL, QueueMatrixData, formatTimeframe, KrakenDualCredentialsStatus } from "./types";
+import { AlphaPage, TradingStrategy, MarketTicker, ExecutionLog, TradeOrder, RunnerMetrics, StrategyPnL, QueueMatrixData, formatTimeframe, KrakenDualCredentialsStatus } from "./types";
 import { getLedgerCurrency, getCurrencySymbol } from "./lib/symbolNormalizer";
-import { safeFetchJson, DashboardInitResponse, KrakenStatusResponse, normalizeQueueMatrix } from "./lib/api";
-import MetricsPanel from "./components/MetricsPanel";
-import TerminalPanel from "./components/TerminalPanel";
-import StrategyEditor from "./components/StrategyEditor";
-import AIReviewer from "./components/AIReviewer";
-import MarketPanel from "./components/MarketPanel";
-import { BacktestingPanel } from "./components/BacktestingPanel";
-import { GeneticOptimizerPanel } from "./components/GeneticOptimizerPanel";
-import QueueMatrixPanel from "./components/QueueMatrixPanel";
-import KrakenLedgersPanel from "./components/KrakenLedgersPanel";
+import { safeFetchJson, safeMutation, DashboardSnapshotResponse, KrakenStatusResponse, PropFirmChallengeSnapshot, normalizeQueueMatrix, normalizeTicker, normalizeTradeOrder } from "./lib/api";
+import NavBar from "./components/NavBar";
+import ErrorBoundary from "./components/ErrorBoundary";
 import KrakenDualAuthModal from "./components/KrakenDualAuthModal";
-import { DataLakePanel } from "./components/DataLakePanel";
-import { SystemHealthPanel } from "./components/quant/SystemHealthPanel";
-import { QuantitativeRegimePanel } from "./components/quant/QuantitativeRegimePanel";
-import { ExecutionRiskPanel } from "./components/quant/ExecutionRiskPanel";
-import { AcademyRegistryPanel } from "./components/quant/AcademyRegistryPanel";
-import { WorkerBotSwarmPanel } from "./components/quant/WorkerBotSwarmPanel";
+const LiveShow = lazy(() => import('./show/LiveShow'));
+
+function readHttpError(status: number, text: string): string {
+  let detail = text.trim();
+  if (detail.length === 0) {
+    detail = "empty response body";
+  } else {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (parsed !== null && typeof parsed === "object") {
+        const body = parsed as { detail?: unknown; error?: unknown };
+        if (typeof body.detail === "string" && body.detail.length > 0) {
+          detail = body.detail;
+        } else if (body.detail !== undefined) {
+          detail = JSON.stringify(body.detail);
+        } else if (typeof body.error === "string" && body.error.length > 0) {
+          detail = body.error;
+        }
+      }
+    } catch {
+      // Body is not JSON; the raw response text is the error.
+    }
+  }
+  return `HTTP ${status}: ${detail}`;
+}
+
+function strategyIdFromResponse(payload: unknown): string {
+  if (payload !== null && typeof payload === "object") {
+    const id = (payload as { id?: unknown }).id;
+    if (typeof id === "string" && id.length > 0) {
+      return id;
+    }
+  }
+  return "";
+}
+
+const MetricsPanel = lazy(() => import("./components/MetricsPanel"));
+const TerminalPanel = lazy(() => import("./components/TerminalPanel"));
+const StrategyEditor = lazy(() => import("./components/StrategyEditor"));
+const AIReviewer = lazy(() => import("./components/AIReviewer"));
+const MarketPanel = lazy(() => import("./components/MarketPanel"));
+const BacktestingPanel = lazy(() => import("./components/BacktestingPanel").then(m => ({ default: m.BacktestingPanel })));
+const GeneticOptimizerPanel = lazy(() => import("./components/GeneticOptimizerPanel").then(m => ({ default: m.GeneticOptimizerPanel })));
+const QueueMatrixPanel = lazy(() => import("./components/QueueMatrixPanel"));
+const KrakenLedgersPanel = lazy(() => import("./components/KrakenLedgersPanel"));
+const DataLakePanel = lazy(() => import("./components/DataLakePanel").then(m => ({ default: m.DataLakePanel })));
+const SystemHealthPanel = lazy(() => import("./components/quant/SystemHealthPanel").then(m => ({ default: m.SystemHealthPanel })));
+const QuantitativeRegimePanel = lazy(() => import("./components/quant/QuantitativeRegimePanel").then(m => ({ default: m.QuantitativeRegimePanel })));
+const ExecutionRiskPanel = lazy(() => import("./components/quant/ExecutionRiskPanel").then(m => ({ default: m.ExecutionRiskPanel })));
+const AcademyRegistryPanel = lazy(() => import("./components/quant/AcademyRegistryPanel").then(m => ({ default: m.AcademyRegistryPanel })));
+const WorkerBotSwarmPanel = lazy(() => import("./components/quant/WorkerBotSwarmPanel").then(m => ({ default: m.WorkerBotSwarmPanel })));
+const ArenaOverlay = lazy(() => import("./components/arena/ArenaOverlay"));
+const PropFirmPanel = lazy(() => import("./components/propfirm/PropFirmPanel"));
 
 export default function App() {
-  // Page Navigation State: 'overview' | 'health' | 'regime' | 'execution' | 'academy' | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues' | 'ledgers' | 'datalake'
-  const [activePage, setActivePage] = useState<'overview' | 'health' | 'regime' | 'execution' | 'academy' | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues' | 'ledgers' | 'datalake'>('overview');
+  // Page Navigation State: 'arena' | 'overview' | 'health' | 'regime' | 'execution' | 'academy' | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues' | 'ledgers' | 'datalake'
+  const [activePage, setActivePage] = useState<AlphaPage>(() => new URLSearchParams(window.location.search).get('view') === 'show' ? 'show' : 'arena');
 
   const [strategies, setStrategies] = useState<TradingStrategy[]>([]);
   const [selectedStrategy, setSelectedStrategy] = useState<TradingStrategy | null>(null);
@@ -43,6 +84,7 @@ export default function App() {
   const [strategyPnL, setStrategyPnL] = useState<StrategyPnL[]>([]);
   const [queueMatrices, setQueueMatrices] = useState<{ paper: QueueMatrixData; live: QueueMatrixData } | null>(null);
   const [isPaperTrading, setIsPaperTrading] = useState<boolean>(true);
+  const [liveTradingEnabled, setLiveTradingEnabled] = useState(false);
   const [hasKrakenKeys, setHasKrakenKeys] = useState<boolean>(false);
   const [hasKrakenSpotKeys, setHasKrakenSpotKeys] = useState<boolean>(false);
   const [hasKrakenFuturesKeys, setHasKrakenFuturesKeys] = useState<boolean>(false);
@@ -50,6 +92,10 @@ export default function App() {
   const [isKrakenOhlcStreamOnline, setIsKrakenOhlcStreamOnline] = useState<boolean>(true);
   const [showKrakenCredentialsModal, setShowKrakenCredentialsModal] = useState<boolean>(false);
   const [isTogglingMode, setIsTogglingMode] = useState<boolean>(false);
+  const pollingRef = useRef(false);
+  const [lastRefreshAt, setLastRefreshAt] = useState<number | null>(null);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [propChallenge, setPropChallenge] = useState<PropFirmChallengeSnapshot | null>(null);
   
   // Historical portfolio values for charting
   const [portfolioHistory, setPortfolioHistory] = useState<{ time: string; balance: number }[]>([]);
@@ -67,42 +113,49 @@ export default function App() {
 
   // Fast Non-Blocking Dashboard Initialization & Polling
   useEffect(() => {
-    // 1. Ultra-fast initial metadata (<100ms)
-    fetchDashboardInit();
-
-    // 2. Parallel non-blocking initial data fetch
-    fetchStrategies();
-    fetchTickers();
-    fetchLogsAndMetrics();
-    fetchQueueMatrices();
-    fetchKrakenStatus();
-
-    // 3. Resilient background polling (throttled when tab is hidden)
-    const interval = setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-        return;
+    // One aggregated snapshot call replaces separate status/metrics/market/queue polls.
+    const refreshDashboard = async () => {
+      if (pollingRef.current) return;
+      pollingRef.current = true;
+      try {
+        const data = await safeFetchJson<DashboardSnapshotResponse>("/api/dashboard/snapshot", undefined, 20000);
+        const ok = Boolean(data?.init && data.status && data.activity && data.queues && Array.isArray(data.market));
+        setRefreshFailed(!ok);
+        if (data) {
+          setIsPaperTrading(data.status.paperTrading);
+          setLiveTradingEnabled(data.status.liveTradingEnabled ?? false);
+          setHasKrakenKeys(data.status.hasCredentials);
+          setHasKrakenSpotKeys(data.status.hasSpotCredentials);
+          setHasKrakenFuturesKeys(data.status.hasFuturesCredentials);
+          setKrakenCredentialsStatus(data.status.credentialsStatus);
+          setIsKrakenOhlcStreamOnline(data.status.ohlcStreamConnected ?? data.status.connected);
+          setTickers(data.market);
+          setLogs(data.activity.logs || []);
+          setMetrics(data.activity.metrics || null);
+          setOrders(data.activity.orders || []);
+          setBalances(data.activity.balances || null);
+          setStrategyPnL(data.activity.strategyPnL || []);
+          setPropChallenge(data.challenge);
+          setQueueMatrices({ paper: normalizeQueueMatrix(data.queues.paper, "paper"), live: normalizeQueueMatrix(data.queues.live, "live") });
+        }
+        if (ok) setLastRefreshAt(Date.now());
+      } finally {
+        pollingRef.current = false;
       }
-      fetchTickers();
-      fetchLogsAndMetrics();
-      fetchQueueMatrices();
-      fetchKrakenStatus();
+    };
+    void fetchStrategies();
+    void refreshDashboard();
+
+    // Resilient polling (6s minimum cadence, throttled while hidden).
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshDashboard();
     }, 6000);
 
     return () => clearInterval(interval);
   }, []);
 
-  const fetchDashboardInit = async () => {
-    const data = await safeFetchJson<DashboardInitResponse>("/api/dashboard/init");
-    if (data) {
-      setIsPaperTrading(data.isPaperTrading);
-      setHasKrakenKeys(data.hasCredentials);
-      if (data.hasSpotCredentials !== undefined) setHasKrakenSpotKeys(data.hasSpotCredentials);
-      if (data.hasFuturesCredentials !== undefined) setHasKrakenFuturesKeys(data.hasFuturesCredentials);
-      if (data.credentialsStatus) setKrakenCredentialsStatus(data.credentialsStatus);
-    }
-  };
-
-  const fetchKrakenStatus = async () => {
+  const fetchKrakenStatus = async (): Promise<boolean> => {
     const data = await safeFetchJson<KrakenStatusResponse>("/api/kraken/status");
     if (data) {
       setIsPaperTrading(data.paperTrading);
@@ -118,9 +171,10 @@ export default function App() {
     } else {
       setIsKrakenOhlcStreamOnline(false);
     }
+    return data !== null;
   };
 
-  const fetchQueueMatrices = async () => {
+  const fetchQueueMatrices = async (): Promise<boolean> => {
     const data = await safeFetchJson<{
       paper: QueueMatrixData;
       live: QueueMatrixData;
@@ -131,22 +185,31 @@ export default function App() {
         live: normalizeQueueMatrix(data.live, "live"),
       });
     }
+    return data !== null;
   };
 
   const handleTogglePaperTrading = async (newVal: boolean) => {
+    if (isTogglingMode || newVal === isPaperTrading) return;
+    if (!newVal) {
+      if (!liveTradingEnabled) {
+        window.alert("Live-Modus ist serverseitig gesperrt. ALPHA_LIVE_TRADING_ENABLED muss vom Betreiber aktiviert werden.");
+        return;
+      }
+      if (!hasKrakenKeys || !hasKrakenSpotKeys || !hasKrakenFuturesKeys) {
+        window.alert("Live-Modus gesperrt: Bitte zuerst beide Kraken-Zugangsdaten konfigurieren und den Status aktualisieren.");
+        return;
+      }
+      const confirmed = window.confirm("LIVE-TRADING AKTIVIEREN? Ab jetzt können echte Orders und Verluste entstehen. Fortfahren?");
+      if (!confirmed) return;
+    }
     setIsTogglingMode(true);
     try {
-      const res = await fetch("/api/kraken/toggle-mode", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paperTrading: newVal })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setIsPaperTrading(data.paperTrading);
-      }
+      const result = await safeMutation<{ paperTrading: boolean }>("/api/kraken/toggle-mode", "POST", { paperTrading: newVal }, 8000);
+      if (!result.ok || typeof result.data?.paperTrading !== "boolean") throw new Error(result.error || "Ungültige Antwort vom Backend");
+      setIsPaperTrading(result.data.paperTrading);
     } catch (err) {
       console.error("Failed to toggle trading mode:", err);
+      window.alert(`Trading-Modus konnte nicht geändert werden: ${err instanceof Error ? err.message : "Verbindungsfehler"}`);
     } finally {
       setIsTogglingMode(false);
     }
@@ -157,14 +220,14 @@ export default function App() {
     if (metrics) {
       const timeStr = new Date().toLocaleTimeString(undefined, { hour12: false });
       setPortfolioHistory(prev => {
-        const next = [...prev, { time: timeStr, balance: (metrics as any).portfolioUSD || 0 }];
+        const next = [...prev, { time: timeStr, balance: metrics.portfolioUSD || 0 }];
         if (next.length > 20) next.shift(); // Keep last 20 ticks
         return next;
       });
     }
   }, [metrics]);
 
-  const fetchStrategies = async () => {
+  const fetchStrategies = async (): Promise<boolean> => {
     const data = await safeFetchJson<TradingStrategy[]>("/api/strategies");
     if (data && Array.isArray(data)) {
       const sanitized = data.map((s, i) => ({
@@ -183,16 +246,18 @@ export default function App() {
         return null;
       });
     }
+    return Array.isArray(data);
   };
 
-  const fetchTickers = async () => {
+  const fetchTickers = async (): Promise<boolean> => {
     const data = await safeFetchJson<MarketTicker[]>("/api/market-data");
-    if (data) {
-      setTickers(data);
+    if (data && Array.isArray(data)) {
+      setTickers(data.map((t) => normalizeTicker(t)));
     }
+    return Array.isArray(data);
   };
 
-  const fetchLogsAndMetrics = async () => {
+  const fetchLogsAndMetrics = async (): Promise<boolean> => {
     const data = await safeFetchJson<{
       logs: ExecutionLog[];
       metrics: RunnerMetrics;
@@ -204,66 +269,88 @@ export default function App() {
     if (data) {
       setLogs(data.logs || []);
       setMetrics(data.metrics || null);
-      setOrders(data.orders || []);
+      setOrders(Array.isArray(data.orders) ? data.orders.map((o) => normalizeTradeOrder(o)) : []);
       setBalances(data.balances || null);
       if (data.strategyPnL) {
         setStrategyPnL(data.strategyPnL);
       }
     }
+    return data !== null;
   };
 
   // ACTIONS
-  const handleUpdateStrategy = async (id: string, updates: Partial<TradingStrategy>) => {
+  const reloadSavedStrategy = async (id: string): Promise<TradingStrategy> => {
+    const res = await fetch("/api/strategies");
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(readHttpError(res.status, text));
+    }
+    let data: unknown;
     try {
-      const res = await fetch(`/api/strategies/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(updates)
-      });
-      if (!res.ok) {
-        const text = await res.text();
-        let errorMsg = `Server error (${res.status})`;
-        try {
-          const parsed = JSON.parse(text);
-          if (parsed.error) errorMsg = parsed.error;
-        } catch {}
-        console.error("Error updating strategy:", errorMsg);
-        return;
-      }
-      const updated = await res.json();
-      setStrategies(prev => prev.map(s => s.id === id ? updated : s));
-      if (selectedStrategy?.id === id) {
-        setSelectedStrategy(updated);
-      }
-    } catch (err) {
-      console.error("Error updating strategy:", err);
+      data = JSON.parse(text) as unknown;
+    } catch {
+      throw new Error(`HTTP ${res.status}: GET /api/strategies returned non-JSON`);
+    }
+    if (!Array.isArray(data)) {
+      throw new Error(`HTTP ${res.status}: GET /api/strategies did not return a list`);
+    }
+    const sanitized: TradingStrategy[] = data.map((item: unknown, index: number) => {
+      const row = (item !== null && typeof item === "object" ? item : {}) as TradingStrategy;
+      return {
+        ...row,
+        id: row.id || `strat-${Date.now()}-${index}`,
+        name: row.name || `Strategy ${index + 1}`,
+        status: row.status || "active",
+      };
+    });
+    setStrategies(sanitized);
+    const saved = sanitized.find((item) => item.id === id);
+    if (!saved) {
+      throw new Error(`HTTP ${res.status}: saved strategy ${id} is missing from GET /api/strategies`);
+    }
+    return saved;
+  };
+
+  const handleUpdateStrategy = async (id: string, updates: Partial<TradingStrategy>) => {
+    const res = await fetch(`/api/strategies/${id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(updates)
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(readHttpError(res.status, text));
+    }
+    const saved = await reloadSavedStrategy(id);
+    setStrategies((prev) => prev.map((item) => item.id === id ? saved : item));
+    if (selectedStrategy?.id === id) {
+      setSelectedStrategy(saved);
     }
   };
 
   const handleCreateStrategy = async (strategy: Partial<TradingStrategy>) => {
-    try {
-      const res = await fetch("/api/strategies", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(strategy)
-      });
-      if (!res.ok) {
-        const text = await res.text();
-        let errorMsg = `Server error (${res.status})`;
-        try {
-          const parsed = JSON.parse(text);
-          if (parsed.error) errorMsg = parsed.error;
-        } catch {}
-        console.error("Error creating strategy:", errorMsg);
-        return;
-      }
-      const created = await res.json();
-      setStrategies(prev => [...prev, created]);
-      setSelectedStrategy(created);
-      fetchLogsAndMetrics();
-    } catch (err) {
-      console.error("Error creating strategy:", err);
+    const res = await fetch("/api/strategies", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(strategy)
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(readHttpError(res.status, text));
     }
+    let created: unknown;
+    try {
+      created = JSON.parse(text) as unknown;
+    } catch {
+      throw new Error(`HTTP ${res.status}: create response was not JSON`);
+    }
+    const createdId = strategyIdFromResponse(created);
+    if (!createdId) {
+      throw new Error(`HTTP ${res.status}: create response missing id`);
+    }
+    const saved = await reloadSavedStrategy(createdId);
+    setSelectedStrategy(saved);
+    void fetchLogsAndMetrics();
   };
 
   const handleDeleteStrategy = async (id: string) => {
@@ -370,7 +457,7 @@ export default function App() {
 
   return (
     <div id="application-container" className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col font-sans">
-      {/* 1. Global Navigation Header with Page Tabs */}
+      {/* 1. Global Navigation Header with Page Tabs (the Arena is a full-bleed broadcast overlay) */}
       <header className="bg-zinc-900 border-b border-zinc-800 px-6 py-3 flex items-center justify-between flex-wrap gap-4 select-none shrink-0 sticky top-0 z-30">
         <div className="flex items-center space-x-6">
           <div className="flex items-center space-x-3">
@@ -388,209 +475,17 @@ export default function App() {
             </div>
           </div>
 
-          {/* Primary View Switcher Tabs */}
-          <nav className="flex items-center bg-zinc-950 p-1 rounded-lg border border-zinc-800/80 shadow-inner flex-wrap gap-1">
-            <button
-              id="nav-tab-overview"
-              onClick={() => setActivePage('overview')}
-              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'overview'
-                  ? 'bg-zinc-800 text-white shadow-sm border border-zinc-700/60'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <LayoutDashboard className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Overview</span>
-            </button>
-
-            <button
-              id="nav-tab-health"
-              onClick={() => setActivePage('health')}
-              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'health'
-                  ? 'bg-blue-950/80 text-blue-300 shadow-sm border border-blue-600/70 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Radio className="w-3.5 h-3.5 text-blue-400" />
-              <span>System Health</span>
-              <span className="bg-blue-900/60 text-blue-300 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase">
-                SSE M00-17
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-regime"
-              onClick={() => setActivePage('regime')}
-              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'regime'
-                  ? 'bg-indigo-950/80 text-indigo-300 shadow-sm border border-indigo-600/70 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Activity className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Regimes &amp; DFA</span>
-              <span className="bg-indigo-900/60 text-indigo-300 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase">
-                M03/10/14
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-execution"
-              onClick={() => setActivePage('execution')}
-              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'execution'
-                  ? 'bg-emerald-950/80 text-emerald-300 shadow-sm border border-emerald-600/70 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              <span>M8 Execution &amp; Risk</span>
-              <span className="bg-emerald-900/60 text-emerald-300 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase">
-                Kelly
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-academy"
-              onClick={() => setActivePage('academy')}
-              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'academy'
-                  ? 'bg-purple-950/80 text-purple-300 shadow-sm border border-purple-600/70 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <ShieldAlert className="w-3.5 h-3.5 text-purple-400" />
-              <span>Academy &amp; Drills</span>
-              <span className="bg-purple-900/60 text-purple-300 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase">
-                85/100
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-orchestrator"
-              onClick={() => setActivePage('orchestrator')}
-              className={`flex items-center space-x-2 px-3 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'orchestrator'
-                  ? 'bg-zinc-800 text-white shadow-sm border border-zinc-700/60'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Code2 className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Orchestrator</span>
-              {metrics?.activeWorkers ? (
-                <span className="bg-emerald-950/90 border border-emerald-700/80 text-emerald-300 text-[10px] px-2 py-0.5 rounded-full font-bold shadow-[0_0_6px_rgba(16,185,129,0.3)] flex items-center space-x-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  <span>{metrics.activeWorkers} active</span>
-                </span>
-              ) : (
-                <span className="bg-zinc-800/90 text-zinc-300 border border-zinc-700/60 text-[10px] px-2 py-0.5 rounded-full font-mono font-medium">
-                  {strategies.length}
-                </span>
-              )}
-            </button>
-
-            <button
-              id="nav-tab-swarm"
-              onClick={() => setActivePage('swarm')}
-              className={`flex items-center space-x-2 px-3 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'swarm'
-                  ? 'bg-cyan-950/90 text-cyan-300 shadow-sm border border-cyan-500/70 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Bot className="w-3.5 h-3.5 text-cyan-400" />
-              <span>The Swarm (Worker Bots)</span>
-              <span className="bg-cyan-950/80 text-cyan-300 border border-cyan-700/60 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping" />
-                <span>Autonomous</span>
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-backtesting"
-              onClick={() => setActivePage('backtesting')}
-              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'backtesting'
-                  ? 'bg-zinc-800 text-white shadow-sm border border-zinc-700/60'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <BarChart3 className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Strategy Backtesting</span>
-              <span className="bg-emerald-950/80 text-emerald-400 border border-emerald-800/60 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider">
-                OHLC
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-genetic-optimizer"
-              onClick={() => setActivePage('genetic')}
-              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'genetic'
-                  ? 'bg-purple-950/60 text-purple-300 shadow-sm border border-purple-700/80 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Dna className="w-3.5 h-3.5 text-purple-400" />
-              <span>Genetic Optimizer</span>
-              <span className="bg-purple-900/70 text-purple-300 border border-purple-700/60 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider">
-                WFO-30/50
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-queue-matrices"
-              onClick={() => setActivePage('queues')}
-              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'queues'
-                  ? 'bg-zinc-800 text-white shadow-sm border border-zinc-700/60'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Layers className="w-3.5 h-3.5 text-amber-400" />
-              <span>Queue Matrices</span>
-              <span className="bg-amber-950/80 text-amber-300 border border-amber-800/60 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider">
-                L2 &amp; L4
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-ledgers"
-              onClick={() => setActivePage('ledgers')}
-              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'ledgers'
-                  ? 'bg-zinc-800 text-white shadow-sm border border-zinc-700/60'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Position Ledgers</span>
-              <span className="bg-emerald-950/80 text-emerald-300 border border-emerald-800/60 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider">
-                Spot &amp; Pro
-              </span>
-            </button>
-
-            <button
-              id="nav-tab-datalake"
-              onClick={() => setActivePage('datalake')}
-              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
-                activePage === 'datalake'
-                  ? 'bg-cyan-950/70 text-cyan-300 shadow-sm border border-cyan-700/80 font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
-              }`}
-            >
-              <Database className="w-3.5 h-3.5 text-cyan-400" />
-              <span>OHLCV Data Lake</span>
-              <span className="bg-cyan-950/80 text-cyan-300 border border-cyan-800/60 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider">
-                Parquet &amp; DuckDB
-              </span>
-            </button>
-          </nav>
+          <NavBar activePage={activePage} onNavigate={(page) => setActivePage(page)} />
         </div>
 
         {/* Global telemetry stats & Queue Status in header */}
         <div className="flex items-center space-x-3 sm:space-x-4">
+          <div role="status" aria-live="polite" className={`text-[10px] font-mono ${refreshFailed ? "text-rose-300" : "text-zinc-500"}`} title={lastRefreshAt ? `Letztes erfolgreiches Update: ${new Date(lastRefreshAt).toLocaleTimeString()}` : "Noch keine erfolgreiche Aktualisierung"}>
+            {refreshFailed ? "API VERBINDUNG FEHLERHAFT" : lastRefreshAt ? `AKTUALISIERT ${new Date(lastRefreshAt).toLocaleTimeString()}` : "DATEN WERDEN GELADEN"}
+          </div>
+          <button type="button" id="execution-mode-toggle" disabled={isTogglingMode} onClick={() => void handleTogglePaperTrading(!isPaperTrading)} aria-label={isPaperTrading ? "Live-Modus aktivieren" : "Zum Paper-Modus wechseln"} className={`rounded-lg border px-3 py-1.5 text-[10px] font-mono font-bold uppercase transition-colors disabled:opacity-50 ${isPaperTrading ? "border-amber-700 bg-amber-950/60 text-amber-200 hover:bg-amber-900/60" : "border-rose-700 bg-rose-950/60 text-rose-200 hover:bg-rose-900/60"}`}>
+            {isTogglingMode ? "MODUS WECHSEL..." : isPaperTrading ? "PAPER · LIVE AKTIVIEREN" : "LIVE · ZU PAPER"}
+          </button>
           {/* Kraken Dual API Status Badge (Spot & Futures) with Animated OHLC Stream Glow */}
           <button
             id="header-kraken-dual-keys-badge"
@@ -681,9 +576,15 @@ export default function App() {
       </header>
 
       {/* 2. Main Body Content Switcher with Animation */}
-      <main className="flex-1 overflow-y-auto p-5 sm:p-6">
+      <main className={`flex-1 overflow-y-auto ${activePage === 'arena' ? 'p-0' : 'p-5 sm:p-6'}`}>
+        <Suspense fallback={<div role="status" aria-live="polite" className="min-h-[45vh] grid place-items-center text-sm font-mono text-emerald-300"><div className="w-full max-w-xl space-y-3 p-6"><div className="h-5 w-48 rounded bg-zinc-800 animate-pulse"/><div className="h-28 rounded-xl bg-zinc-900 animate-pulse"/><div className="h-40 rounded-xl bg-zinc-900/70 animate-pulse"/><span className="sr-only">Ansicht wird geladen</span></div></div>}>
+        <ErrorBoundary key={activePage} label={activePage}>
         <AnimatePresence mode="wait">
-          {activePage === 'overview' ? (
+          {activePage === 'arena' ? (
+            <ArenaOverlay
+              onOpenOrchestrator={() => setActivePage('orchestrator')}
+            />
+          ) : activePage === 'overview' ? (
             /* ======================================================== */
             /* PAGE 1: OVERVIEW & TELEMETRY DASHBOARD                   */
             /* ======================================================== */
@@ -808,7 +709,7 @@ export default function App() {
                       </div>
 
                       <div className="text-2xl font-mono font-bold text-white mt-1">
-                        {activeCurrency.symbol}{((metrics as any)?.portfolioUSD || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {activeCurrency.symbol}{(metrics?.portfolioUSD || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </div>
                     </div>
                     <div className={`px-2 py-0.5 rounded text-xs font-mono flex items-center gap-1 ${
@@ -1158,6 +1059,8 @@ export default function App() {
             >
               <ExecutionRiskPanel />
             </motion.div>
+          ) : activePage === 'show' ? (
+            <LiveShow />
           ) : activePage === 'academy' ? (
             /* ======================================================== */
             /* PILLAR D: ACADEMY, STRESS DRILLS & REGISTRY (M-04..08,13)*/
@@ -1374,7 +1277,7 @@ export default function App() {
                           </div>
                           <div className="flex justify-between items-center border-b border-zinc-800 pb-1.5">
                             <span className="text-zinc-400">Volume Traded</span>
-                            <span className="text-white font-medium">${pnl.volumeTradedUSD.toLocaleString()}</span>
+                            <span className="text-white font-medium">${(Number(pnl.volumeTradedUSD) || 0).toLocaleString()}</span>
                           </div>
                           <div className="flex justify-between items-center">
                             <span className="text-zinc-400">Hard Stop Risk</span>
@@ -1401,7 +1304,7 @@ export default function App() {
                     onCreateStrategy={handleCreateStrategy}
                     onDeleteStrategy={handleDeleteStrategy}
                     onToggleRun={handleToggleRun}
-                    onReloadStrategies={fetchStrategies}
+                    onReloadStrategies={async () => { await fetchStrategies(); }}
                     onArchiveStrategy={handleArchiveStrategy}
                     onRestoreStrategy={handleRestoreStrategy}
                   />
@@ -1431,7 +1334,7 @@ export default function App() {
                         await handleUpdateStrategy(strategyUpdates.id, strategyUpdates);
                       }
                     }}
-                    onReloadStrategies={fetchStrategies}
+                    onReloadStrategies={async () => { await fetchStrategies(); }}
                   />
                 </div>
               </div>
@@ -1504,7 +1407,7 @@ export default function App() {
                   }
                   setActivePage('backtesting');
                 }}
-                onReloadStrategies={fetchStrategies}
+                onReloadStrategies={async () => { await fetchStrategies(); }}
               />
             </motion.div>
           ) : activePage === 'queues' ? (
@@ -1551,6 +1454,10 @@ export default function App() {
                 onRefreshTrigger={fetchKrakenStatus}
               />
             </motion.div>
+          ) : activePage === 'propfirm' ? (
+            <motion.div key="propfirm-page" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.18 }}>
+              <PropFirmPanel pair={selectedStrategy?.assetPair || "BTC/USD"} activeChallenge={propChallenge} />
+            </motion.div>
           ) : (
             /* ======================================================== */
             /* PAGE 7: ENTERPRISE OHLCV DATA LAKE & DUCKDB COMPUTE      */
@@ -1572,6 +1479,8 @@ export default function App() {
             </motion.div>
           )}
         </AnimatePresence>
+        </ErrorBoundary>
+        </Suspense>
       </main>
 
       {/* Global Kraken Dual API Architecture Modal */}

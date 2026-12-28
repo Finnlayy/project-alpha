@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid } from "recharts";
 import { safeFetchJson } from "../../lib/api";
+import { MfeMaeScatter } from "./MfeMaeScatter";
 
 export function AcademyRegistryPanel() {
   const [activeSubTab, setActiveSubTab] = useState<'evolution' | 'bootstrap' | 'registry' | 'drills' | 'shadow' | 'postmortem'>('drills');
@@ -513,72 +514,81 @@ export function AcademyRegistryPanel() {
         </div>
       )}
 
-      {/* VIEW 6: Post-Mortem RAG Analyzer (Modul 13) */}
+      {/* VIEW 6: Post-Mortem & MFE/MAE Autopsy Analyzer (Modul 13) */}
       {activeSubTab === 'postmortem' && (
         <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-6">
-          <div className="flex items-center justify-between pb-4 border-b border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-800">
             <div>
               <h3 className="text-sm font-semibold text-slate-200 uppercase tracking-wider flex items-center gap-2">
                 <Search className="w-5 h-5 text-indigo-400" />
-                Trade Loss Post-Mortem RAG Analyzer (Modul 13)
+                Trade Autopsy &amp; Post-Mortem Analyzer (Modul 13)
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Vector similarity search across historical drawdown events with LLM root-cause remediation guidance.
+                Real DuckDB ledger autopsy across GOOD, WATCH, CLEAN_LOSS, BAD, and NEUTRAL_LOSS zones.
               </p>
             </div>
-          </div>
-
-          <div className="flex gap-2">
-            <input
-              type="text"
-              value={ragQuery}
-              onChange={(e) => setRagQuery(e.target.value)}
-              placeholder="Query historical failure mode (e.g. slippage spike on liquidity dry-up)..."
-              className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
-            />
             <button
               onClick={handleRunPostMortem}
               disabled={isLoadingRAG}
-              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold tracking-wider transition-colors"
+              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold tracking-wider transition-colors flex items-center gap-1.5"
             >
-              SEARCH INCIDENTS
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingRAG ? "animate-spin" : ""}`} />
+              ANALYZE LEDGER
             </button>
           </div>
 
-          <div className="space-y-3">
-            {[
-              {
-                id: "INC-2026-042",
-                title: "Flash Liquidity Deficit during CME Futures Roll",
-                similarity: 0.94,
-                root_cause: "Orderbook bid-depth thinned below 5 BTC threshold while market taker order attempted 12 BTC execution.",
-                remediation: "Enforce Gate 5 ADV limit and switch from direct MARKET to TWAP/Iceberg slicing."
-              },
-              {
-                id: "INC-2026-019",
-                title: "Regime Misalignment during Sudden Range Expansion",
-                similarity: 0.88,
-                root_cause: "Mean-reversion strategy held long position when DFA Hurst spiked from 0.42 to 0.68.",
-                remediation: "Dynamic stop-out triggered whenever Hurst derivative dH/dt > 0.15 per hour."
-              }
-            ].map((inc) => (
-              <div key={inc.id} className="p-4 bg-slate-950/60 rounded-xl border border-slate-800 space-y-2">
-                <div className="flex justify-between items-center">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-mono font-bold text-indigo-400">{inc.id}</span>
-                    <h5 className="text-xs font-semibold text-slate-200">{inc.title}</h5>
-                  </div>
-                  <span className="text-[10px] font-mono bg-indigo-950 text-indigo-300 px-2 py-0.5 rounded border border-indigo-800">
-                    Similarity: {(inc.similarity * 100).toFixed(0)}%
-                  </span>
+          {ragResult ? (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs font-mono">
+                <div className="p-3 bg-slate-950/70 rounded-lg border border-slate-800">
+                  <span className="text-slate-400 block text-[10px]">Total Trades</span>
+                  <strong className="text-slate-100 text-base">{ragResult.totalTrades ?? 0}</strong>
                 </div>
-                <p className="text-xs text-slate-400"><strong className="text-slate-300">Root Cause:</strong> {inc.root_cause}</p>
-                <div className="p-2.5 bg-slate-900 rounded-lg border border-slate-800/80 text-xs text-emerald-300">
-                  <strong className="text-emerald-400">Auto-Remediation Plan:</strong> {inc.remediation}
+                <div className="p-3 bg-slate-950/70 rounded-lg border border-slate-800">
+                  <span className="text-slate-400 block text-[10px]">Win Rate</span>
+                  <strong className="text-emerald-400 text-base">{ragResult.winRate ?? 0}%</strong>
+                </div>
+                <div className="p-3 bg-slate-950/70 rounded-lg border border-slate-800">
+                  <span className="text-slate-400 block text-[10px]">Average R</span>
+                  <strong className="text-cyan-400 text-base">{ragResult.averageR ?? 0}R</strong>
+                </div>
+                <div className="p-3 bg-slate-950/70 rounded-lg border border-slate-800">
+                  <span className="text-slate-400 block text-[10px]">Avg MFE %</span>
+                  <strong className="text-emerald-300 text-base">{ragResult.averageMFE ?? 0}%</strong>
+                </div>
+                <div className="p-3 bg-slate-950/70 rounded-lg border border-slate-800">
+                  <span className="text-slate-400 block text-[10px]">Avg MAE %</span>
+                  <strong className="text-rose-300 text-base">{ragResult.averageMAE ?? 0}%</strong>
                 </div>
               </div>
-            ))}
-          </div>
+
+              <MfeMaeScatter trades={ragResult.trades || []} />
+
+              {Array.isArray(ragResult.worstTrades) && ragResult.worstTrades.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="text-xs font-mono font-semibold text-slate-300 uppercase tracking-wider">Worst Ledger Trades</h4>
+                  {ragResult.worstTrades.map((t: any) => (
+                    <div key={t.id} className="p-3 bg-slate-950/60 rounded-lg border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                      <div>
+                        <span className="text-indigo-300 font-bold">{t.pair}</span>{" "}
+                        <span className="text-slate-400">({t.side} · {t.exit_reason})</span>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="text-slate-300">Zone: <strong>{t.zone}</strong></span>
+                        <span className={Number(t.net_pnl) >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                          {Number(t.net_pnl) >= 0 ? "+" : ""}${Number(t.net_pnl).toFixed(2)}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="p-6 bg-slate-950/50 rounded-xl border border-dashed border-slate-800 text-center text-xs font-mono text-slate-400">
+              Click <strong>ANALYZE LEDGER</strong> to inspect real closed trades, MFE/MAE scatter, and autopsy zones.
+            </div>
+          )}
         </div>
       )}
     </div>

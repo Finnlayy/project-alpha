@@ -69,6 +69,15 @@ class KrakenMCPBridge:
         base = {"routing": routing, "tool": tool_name}
         cfg_ok = routing["executionMode"].startswith("real")
         needs_auth = tool_name in self.FUTURES_TOOLS | self.SPOT_TOOLS
+        order_tools = {"place_spot_order", "cancel_spot_order", "place_futures_order", "cancel_futures_order", "close_futures_position"}
+        if tool_name in order_tools and not (
+            self.settings.live_trading_enabled
+            and self.settings.execution_mode == "live"
+            and self.settings.live_credentials_verified
+            and self.settings.spot.configured
+            and self.settings.futures.configured
+        ):
+            return {**base, "status": "blocked", "error": "external orders are locked; deployment flag, LIVE mode and both authenticated key checks are required"}
 
         try:
             data = self._dispatch(tool_name, arguments)

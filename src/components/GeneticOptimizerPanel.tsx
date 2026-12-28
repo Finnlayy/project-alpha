@@ -25,7 +25,8 @@ import {
   GeneticOptimizationResult, 
   GenerationHistoryPoint,
   TradingStrategy,
-  GeneticChromosome 
+  GeneticChromosome,
+  CounterfactualReplayResult
 } from "../types";
 
 function refusalDetail(payload: unknown): string {
@@ -86,12 +87,95 @@ function resultField(result: GeneticOptimizationResult, key: string): unknown {
   return (result as unknown as Record<string, unknown>)[key];
 }
 
+function summaryMetric(summary: unknown, key: string): number | null {
+  if (!isRecord(summary) || !(key in summary)) {
+    return null;
+  }
+  return finiteNumber(summary[key]);
+}
+
+function stableGenomeId(genes: unknown): string {
+  if (!isRecord(genes)) {
+    return "g-none";
+  }
+  const canonical = Object.keys(genes).sort().map((key) => `${key}=${String(genes[key])}`).join("|");
+  let hash = 2166136261;
+  for (let index = 0; index < canonical.length; index += 1) {
+    hash ^= canonical.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `g-${(hash >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+function withInSampleFields(row: Record<string, unknown>, rank: number): GeneticIndividual {
+  const summary = isRecord(row.inSampleSummary) ? row.inSampleSummary : null;
+  const id = typeof row.id === "string" && row.id.length > 0 ? row.id : stableGenomeId(row.genes);
+  const givenRank = finiteNumber(row.rank);
+  return {
+    ...(row as unknown as GeneticIndividual),
+    id,
+    genes: (isRecord(row.genes) ? row.genes : {}) as unknown as GeneticIndividual["genes"],
+    rank: givenRank === null ? rank : givenRank,
+    inSampleSummary: summary as unknown as GeneticIndividual["inSampleSummary"],
+    outOfSampleSummary: (isRecord(row.outOfSampleSummary) ? row.outOfSampleSummary : null) as unknown as GeneticIndividual["outOfSampleSummary"],
+    overallReturn: (finiteNumber(row.overallReturn) ?? summaryMetric(summary, "totalReturnPercent")) as GeneticIndividual["overallReturn"],
+    sharpeRatio: (finiteNumber(row.sharpeRatio) ?? summaryMetric(summary, "sharpeRatio")) as GeneticIndividual["sharpeRatio"],
+    overallDrawdown: (finiteNumber(row.overallDrawdown) ?? summaryMetric(summary, "maxDrawdownPercent")) as GeneticIndividual["overallDrawdown"],
+    winRate: (finiteNumber(row.winRate) ?? summaryMetric(summary, "winRate")) as GeneticIndividual["winRate"],
+    tradesCount: (finiteNumber(row.tradesCount) ?? summaryMetric(summary, "totalTrades")) as GeneticIndividual["tradesCount"],
+    fitness: finiteNumber(row.fitness) as GeneticIndividual["fitness"],
+    robustnessIndex: finiteNumber(row.robustnessIndex) as GeneticIndividual["robustnessIndex"],
+  };
+}
+
 function populationRows(result: GeneticOptimizationResult): GeneticIndividual[] | null {
   const population = resultField(result, "population");
   if (!Array.isArray(population)) {
     return null;
   }
-  return population.filter((row): row is GeneticIndividual => isRecord(row));
+  const records = population.filter((row): row is Record<string, unknown> => isRecord(row));
+  const order = records.map((row, index) => ({ index, fitness: finiteNumber(row.fitness) }));
+  order.sort((left, right) => {
+    if (left.fitness === null && right.fitness === null) {
+      return left.index - right.index;
+    }
+    if (left.fitness === null) {
+      return 1;
+    }
+    if (right.fitness === null) {
+      return -1;
+    }
+    if (left.fitness !== right.fitness) {
+      return right.fitness - left.fitness;
+    }
+    return left.index - right.index;
+  });
+  const computedRank = new Map<number, number>();
+  order.forEach((item, position) => computedRank.set(item.index, position + 1));
+  return records.map((row, index) => withInSampleFields(row, computedRank.get(index) ?? index + 1));
+}
+
+function populationNoteText(result: GeneticOptimizationResult): string | null {
+  const explicit = resultField(result, "populationNote");
+  if (typeof explicit === "string" && explicit.trim().length > 0) {
+    return explicit;
+  }
+  const rows = populationRows(result);
+  if (!rows || rows.length === 0) {
+    return null;
+  }
+  const allZero = rows.every((row) => finiteNumber(row.fitness) === 0);
+  if (!allZero) {
+    return null;
+  }
+  const starved = rows.every((row) => {
+    const trades = summaryMetric(row.inSampleSummary, "totalTrades");
+    return trades !== null && trades < 30;
+  });
+  if (!starved) {
+    return null;
+  }
+  return "Every genome scored fitness 0 because each in-sample backtest had fewer than 30 trades.";
 }
 
 function completedGenerations(result: GeneticOptimizationResult): number | null {
@@ -147,9 +231,9 @@ function isInspectable(value: unknown): value is GeneticIndividual {
     return false;
   }
   return typeof value.id === "string"
+    && value.id.length > 0
     && isRecord(value.genes)
-    && isRecord(value.inSampleSummary)
-    && isRecord(value.outOfSampleSummary);
+    && isRecord(value.inSampleSummary);
 }
 
 function RunStatusNotice({
@@ -231,6 +315,9 @@ export function GeneticOptimizerPanel({
   // Deployment UI feedback state
   const [deploying, setDeploying] = useState(false);
   const [deploySuccess, setDeploySuccess] = useState<string | null>(null);
+  const [deployError, setDeployError] = useState<string | null>(null);
+  const [replayResult, setReplayResult] = useState<CounterfactualReplayResult | null>(null);
+  const [isRunningReplay, setIsRunningReplay] = useState(false);
   const [runRefusal, setRunRefusal] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
 
@@ -298,6 +385,8 @@ export function GeneticOptimizerPanel({
   const handleRunOptimization = async (isInitialSeed: boolean = false) => {
     setIsRunning(true);
     setDeploySuccess(null);
+    setDeployError(null);
+    setReplayResult(null);
     setRunRefusal(null);
     setOptimizationResult(null);
     setSelectedIndividual(null);
@@ -317,14 +406,18 @@ export function GeneticOptimizerPanel({
       }
 
       const payload: unknown = await res.json();
-      if (!isRecord(payload)) {
+      if (!payload || typeof payload !== "object") {
         const message = `Route refused the run (${res.status}): response had no result`;
         console.error("Optimization failed:", message);
         setRunRefusal(message);
         return;
       }
-
-      setOptimizationResult(payload as unknown as GeneticOptimizationResult);
+      const result = payload as GeneticOptimizationResult;
+      setOptimizationResult(result);
+      setSelectedIndividual(result.bestIndividual);
+      if (result.counterfactualReplay) {
+        setReplayResult(result.counterfactualReplay);
+      }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Optimization refused";
       console.error("Optimization failed:", message);
@@ -334,11 +427,42 @@ export function GeneticOptimizerPanel({
     }
   };
 
+  const handleRunCounterfactualReplay = async (individual: GeneticIndividual) => {
+    if (!individual) return;
+    setIsRunningReplay(true);
+    try {
+      const res = await fetch("/api/genetic/counterfactual-replay", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          assetPair: config.assetPair,
+          interval: config.interval,
+          candleCount: config.candleCount,
+          initialBalance: config.initialBalance,
+          feePercent: config.feePercent,
+          slippagePercent: config.slippagePercent,
+          genes: individual.genes,
+          baselineGenes: optimizationResult?.baselineIndividual?.genes,
+          baselineStrategyId: config.baselineStrategyId,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setReplayResult(data);
+      }
+    } catch (err) {
+      console.error("Counterfactual replay failed:", err);
+    } finally {
+      setIsRunningReplay(false);
+    }
+  };
+
   // Deploy Evolved Strategy directly into Kraken Strategy Orchestrator
   const handleDeployToOrchestrator = async (individual: GeneticIndividual, autoActivate: boolean = true) => {
     if (!individual) return;
     setDeploying(true);
     setDeploySuccess(null);
+    setDeployError(null);
 
     try {
       const isSeeded = config.baselineStrategyId && config.baselineStrategyId !== 'none';
@@ -360,15 +484,20 @@ export function GeneticOptimizerPanel({
           interval: config.interval,
           strategyName: evolvedName,
           autoActivate,
-          baselineStrategyId: isSeeded ? config.baselineStrategyId : undefined
+          baselineStrategyId: isSeeded ? config.baselineStrategyId : undefined,
+          nTrials: (config.populationSize || 30) * (config.maxGenerations || 50),
         })
       });
 
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error("Failed to deploy evolved strategy.");
+        const detail = typeof data.detail === "string"
+          ? data.detail
+          : data.detail?.message || (Array.isArray(data.detail?.reasons) ? data.detail.reasons.join(" · ") : "Failed to deploy evolved strategy.");
+        setDeployError(detail);
+        return;
       }
 
-      const data = await res.json();
       if (data.archivedStrategy) {
         setDeploySuccess(`✨ Deployed evolved v${data.strategy.version || nextVersion} strategy "${data.strategy.name}" and archived ancestor "${data.archivedStrategy.name}"!`);
       } else {
@@ -386,6 +515,7 @@ export function GeneticOptimizerPanel({
       }, 1200);
     } catch (err: any) {
       console.error("Deployment error:", err);
+      setDeployError(err?.message || "Deployment request failed.");
     } finally {
       setDeploying(false);
     }
@@ -474,9 +604,16 @@ export function GeneticOptimizerPanel({
   const outOfSampleCandleCount = optimizationResult
     ? responseCandleCount(optimizationResult, "outOfSampleCandles", "splitOutOfSample")
     : null;
-  const bestIndividual = optimizationResult && isRecord(resultField(optimizationResult, "bestIndividual"))
-    ? resultField(optimizationResult, "bestIndividual") as GeneticIndividual
+  const rawBest = optimizationResult && isRecord(resultField(optimizationResult, "bestIndividual"))
+    ? resultField(optimizationResult, "bestIndividual") as Record<string, unknown>
     : null;
+  const mappedBest = rawBest ? withInSampleFields(rawBest, finiteNumber(rawBest.rank) ?? 1) : null;
+  const rankedFirst = population?.find((row) => row.rank === 1) ?? population?.[0] ?? null;
+  const bestIndividual = mappedBest && isInspectable(mappedBest)
+    ? mappedBest
+    : (rankedFirst && isInspectable(rankedFirst) ? rankedFirst : null);
+  const populationNote = optimizationResult ? populationNoteText(optimizationResult) : null;
+  const bestNumbersAreInSample = !isRecord(bestIndividual?.outOfSampleSummary);
   const bestReturn = finiteNumber(bestIndividual?.overallReturn);
   const bestIsReturn = nestedNumber(bestIndividual, "inSampleSummary", "totalReturnPercent");
   const bestOosReturn = nestedNumber(bestIndividual, "outOfSampleSummary", "totalReturnPercent");
@@ -840,6 +977,14 @@ export function GeneticOptimizerPanel({
             </span>
           </div>
         )}
+
+        {/* WFO / DSR Deployment Rejection Banner */}
+        {deployError && (
+          <div className="mt-3 p-2.5 bg-rose-950/70 border border-rose-800/80 rounded-lg flex items-center space-x-2 text-xs font-mono text-rose-300">
+            <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0" />
+            <span>{deployError}</span>
+          </div>
+        )}
       </div>
 
       {/* 2. Top Metric Scorecards & Baseline Comparison */}
@@ -934,7 +1079,7 @@ export function GeneticOptimizerPanel({
           {/* Best Genome Return */}
           <div className="bg-zinc-900 border border-zinc-800 p-3.5 rounded-lg shadow-sm">
             <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-wider block">
-              Best Genome Return
+              {bestNumbersAreInSample ? "Best Genome Return (in-sample)" : "Best Genome Return"}
             </span>
             <div className="text-xl font-mono font-bold text-white mt-1 flex items-baseline gap-1.5">
               <span className={bestReturn !== null && bestReturn >= 0 ? "text-emerald-400" : "text-rose-400"}>
@@ -951,7 +1096,7 @@ export function GeneticOptimizerPanel({
           {/* Sharpe Ratio */}
           <div className="bg-zinc-900 border border-zinc-800 p-3.5 rounded-lg shadow-sm">
             <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-wider block">
-              Sharpe Ratio
+              {bestNumbersAreInSample ? "Sharpe Ratio (in-sample)" : "Sharpe Ratio"}
             </span>
             <div className="text-xl font-mono font-bold text-purple-400 mt-1">
               {bestSharpe === null ? "—" : bestSharpe.toFixed(2)}
@@ -964,7 +1109,7 @@ export function GeneticOptimizerPanel({
           {/* Max Drawdown */}
           <div className="bg-zinc-900 border border-zinc-800 p-3.5 rounded-lg shadow-sm">
             <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-wider block">
-              Max Drawdown
+              {bestNumbersAreInSample ? "Max Drawdown (in-sample)" : "Max Drawdown"}
             </span>
             <div className="text-xl font-mono font-bold text-rose-400 mt-1">
               {bestDrawdown === null ? "—" : `-${bestDrawdown}%`}
@@ -977,7 +1122,7 @@ export function GeneticOptimizerPanel({
           {/* Win Rate */}
           <div className="bg-zinc-900 border border-zinc-800 p-3.5 rounded-lg shadow-sm">
             <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-wider block">
-              Win Rate
+              {bestNumbersAreInSample ? "Win Rate (in-sample)" : "Win Rate"}
             </span>
             <div className="text-xl font-mono font-bold text-white mt-1">
               {bestWinRate === null ? "—" : `${bestWinRate}%`}
@@ -1018,6 +1163,98 @@ export function GeneticOptimizerPanel({
             <span className="text-[10px] font-mono text-purple-400">
               Ready for Orchestrator
             </span>
+          </div>
+        </div>
+
+        {/* WFO/DSR Gate & Counterfactual Replay Card (Blueprint v1.2.0) */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          {/* WFO / DSR Promotion Gate */}
+          {(selectedIndividual?.wfoGate || optimizationResult.wfoGate) && (() => {
+            const gate = selectedIndividual?.wfoGate || optimizationResult.wfoGate!;
+            return (
+              <div className={`p-3.5 rounded-lg border font-mono text-xs ${
+                gate.passed
+                  ? "bg-emerald-950/30 border-emerald-800/60"
+                  : "bg-amber-950/30 border-amber-800/60"
+              }`}>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center gap-2">
+                    <Shield className={`w-4 h-4 ${gate.passed ? "text-emerald-400" : "text-amber-400"}`} />
+                    <span className="font-bold uppercase tracking-wider text-zinc-100">
+                      WFO / DSR Promotion Gate
+                    </span>
+                  </div>
+                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                    gate.passed
+                      ? "bg-emerald-950 text-emerald-300 border-emerald-700"
+                      : "bg-amber-950 text-amber-300 border-amber-700"
+                  }`}>
+                    {gate.passed ? "PASSED (DSR ≥ 0.95)" : "BLOCKED"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-2 text-[11px] text-zinc-300">
+                  <div><span className="text-zinc-500 block text-[9px]">IS DSR</span><strong>{gate.isDsr.toFixed(3)}</strong></div>
+                  <div><span className="text-zinc-500 block text-[9px]">OOS DSR</span><strong>{gate.oosDsr.toFixed(3)}</strong></div>
+                  <div><span className="text-zinc-500 block text-[9px]">IS / OOS Trades</span><strong>{gate.isTrades} / {gate.oosTrades}</strong></div>
+                  <div><span className="text-zinc-500 block text-[9px]">OOS Sharpe</span><strong>{(gate.oosSharpeRatio ?? 0).toFixed(2)}</strong></div>
+                </div>
+                {!gate.passed && gate.reasons?.length > 0 && (
+                  <div className="mt-2 text-[10px] text-amber-300">
+                    {gate.reasons.join(" · ")}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Counterfactual Replay Panel */}
+          <div className="p-3.5 rounded-lg border border-zinc-800 bg-zinc-900/90 font-mono text-xs">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="flex items-center gap-2">
+                <Compass className="w-4 h-4 text-cyan-400" />
+                <span className="font-bold uppercase tracking-wider text-zinc-100">
+                  Counterfactual Replay (Baseline vs Candidate)
+                </span>
+              </div>
+              <button
+                onClick={() => handleRunCounterfactualReplay(selectedIndividual || optimizationResult.bestIndividual)}
+                disabled={isRunningReplay}
+                className="px-2.5 py-1 rounded bg-cyan-950/70 hover:bg-cyan-900/70 border border-cyan-700/60 text-cyan-300 text-[10px] font-bold flex items-center gap-1"
+              >
+                <RefreshCw className={`w-3 h-3 ${isRunningReplay ? "animate-spin" : ""}`} />
+                Replay Selected
+              </button>
+            </div>
+            {replayResult ? (
+              <div className="grid grid-cols-4 gap-2 text-[11px]">
+                <div>
+                  <span className="text-zinc-500 block text-[9px]">Return Delta</span>
+                  <strong className={replayResult.deltas.returnDeltaPercent >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                    {replayResult.deltas.returnDeltaPercent >= 0 ? "+" : ""}{replayResult.deltas.returnDeltaPercent}%
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block text-[9px]">Sharpe Delta</span>
+                  <strong className={replayResult.deltas.sharpeDelta >= 0 ? "text-cyan-300" : "text-rose-400"}>
+                    {replayResult.deltas.sharpeDelta >= 0 ? "+" : ""}{replayResult.deltas.sharpeDelta}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block text-[9px]">Max DD Delta</span>
+                  <strong className="text-zinc-200">
+                    {replayResult.deltas.drawdownDeltaPercent >= 0 ? "+" : ""}{replayResult.deltas.drawdownDeltaPercent}%
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block text-[9px]">Candidate PF</span>
+                  <strong className="text-purple-300">{replayResult.candidateSummary?.profitFactor ?? "—"}</strong>
+                </div>
+              </div>
+            ) : (
+              <div className="text-[11px] text-zinc-500">
+                Click Replay Selected to compare candidate genome against baseline over the same historical window.
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -1086,6 +1323,16 @@ export function GeneticOptimizerPanel({
           )}
 
           {/* Population leaderboard — rows come only from the response */}
+          {activeViewTab === 'leaderboard' && optimizationResult && populationNote && (
+            <div
+              role="status"
+              data-testid="genetic-population-note"
+              className="bg-amber-950/40 border border-amber-800/70 rounded-xl p-3 text-amber-200 font-mono text-xs"
+            >
+              {populationNote}
+            </div>
+          )}
+
           {activeViewTab === 'leaderboard' && optimizationResult && (
             <div className="bg-zinc-900 border border-zinc-800 rounded-xl overflow-hidden shadow-sm">
               <div className="p-3.5 border-b border-zinc-800 flex items-center justify-between bg-zinc-950/40">
@@ -1116,10 +1363,10 @@ export function GeneticOptimizerPanel({
                       <th className="py-2.5 px-3">Rank</th>
                       <th className="py-2.5 px-3">Genome ID</th>
                       <th className="py-2.5 px-3 text-right">Fitness</th>
-                      <th className="py-2.5 px-3 text-right">Return</th>
-                      <th className="py-2.5 px-3 text-right">Sharpe</th>
-                      <th className="py-2.5 px-3 text-right">Max DD</th>
-                      <th className="py-2.5 px-3 text-right">Win Rate</th>
+                      <th className="py-2.5 px-3 text-right">Return (in-sample)</th>
+                      <th className="py-2.5 px-3 text-right">Sharpe (in-sample)</th>
+                      <th className="py-2.5 px-3 text-right">Max DD (in-sample)</th>
+                      <th className="py-2.5 px-3 text-right">Win Rate (in-sample)</th>
                       <th className="py-2.5 px-3 text-right">Robustness</th>
                       <th className="py-2.5 px-3 text-center">Action</th>
                     </tr>
@@ -1342,7 +1589,9 @@ export function GeneticOptimizerPanel({
                   Walk-Forward In-Sample vs Out-of-Sample Verification
                 </h3>
                 <p className="text-[11px] font-mono text-zinc-400 mt-0.5">
-                  Validates generalization by comparing In-Sample training performance (70% historical OHLC) against unseen Out-of-Sample validation (30%).
+                  {isRecord(selectedIndividual.outOfSampleSummary)
+                    ? "Validates generalization by comparing In-Sample training performance (70% historical OHLC) against unseen Out-of-Sample validation (30%)."
+                    : "These figures are in-sample. Out-of-sample was not computed for this genome."}
                 </p>
               </div>
 
@@ -1441,6 +1690,7 @@ export function GeneticOptimizerPanel({
                       </span>
                     )}
                   </div>
+                  {isRecord(selectedIndividual.outOfSampleSummary) ? (
                   <div className="mt-3 space-y-2 text-xs font-mono">
                     <div className="flex justify-between">
                       <span className="text-zinc-400">Total Return:</span>
@@ -1467,6 +1717,11 @@ export function GeneticOptimizerPanel({
                       <span className="text-zinc-300">{selectedIndividual.outOfSampleSummary.totalTrades}</span>
                     </div>
                   </div>
+                  ) : (
+                    <p className="mt-3 text-xs font-mono text-zinc-400">
+                      Out-of-sample was not computed. The return, Sharpe, drawdown, and win rate on this genome are in-sample.
+                    </p>
+                  )}
                 </div>
               </div>
 

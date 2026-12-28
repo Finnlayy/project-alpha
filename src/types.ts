@@ -3,6 +3,7 @@ export interface TradingStrategy {
   name: string;
   description: string;
   code: string;
+  strategyType?: string;
   status: 'active' | 'inactive' | 'archived' | 'error';
   assetPair: string;
   interval: number; // in minutes (Kraken OHLC timeframe: 1, 5, 15, 30, 60, 240, 1440, etc.)
@@ -39,6 +40,13 @@ export function formatTimeframe(intervalMinutesOrSecs?: number | null): string {
   return `${num}m`;
 }
 
+/** Every top-level view the shell can render. Single source of truth for nav. */
+export type AlphaPage =
+  | "show"
+  | 'arena' | 'overview' | 'health' | 'regime' | 'execution' | 'academy'
+  | 'orchestrator' | 'swarm' | 'backtesting' | 'genetic' | 'queues'
+  | 'ledgers' | 'datalake' | 'propfirm';
+
 export interface MarketTicker {
   pair: string;
   price: number;
@@ -72,6 +80,19 @@ export interface TradeOrder {
   status: 'filled' | 'pending';
   executionMode?: 'paper' | 'live';
   pnl?: number;
+  /** Raw ledger fields passed through by /api/logs and /api/queue-matrices. */
+  instance_id?: string;
+  strategy_id?: string;
+  net_pnl?: number;
+  r_multiple?: number | null;
+  exit_reason?: string;
+  entry_price?: number;
+  exit_price?: number;
+  side?: string;
+  ts_open?: number;
+  ts_close?: number;
+  mfe_pct?: number;
+  mae_pct?: number;
 }
 
 export interface StrategyPnL {
@@ -135,6 +156,7 @@ export interface DailyPnLHeatmapData {
 }
 
 export interface StrategyQueueMatrix {
+  strategyType?: string;
   strategyId: string;
   strategyName: string;
   assetPair: string;
@@ -235,7 +257,10 @@ export interface KrakenProPosition {
 export interface KrakenCredentialDetails {
   configured: boolean;
   keyPreview?: string;
-  source?: 'env' | 'simulated';
+  /** 'env' = a real key loaded from the environment.
+   *  'not_configured' = no key present. The backend never reports a
+   *  fabricated/synthetic credential state (Zero-Dummy Guarantee). */
+  source?: 'env' | 'not_configured';
   apiDomain: string; // 'api.kraken.com' (Spot) vs 'futures.kraken.com' (Futures)
   displayName: string;
   description: string;
@@ -534,6 +559,47 @@ export interface GeneticChromosome {
   riskPerTradePercent: number; // 0.5% - 5.0%
 }
 
+export interface WfoDsrGateResult {
+  passed: boolean;
+  dsrThreshold?: number;
+  isDsr: number;
+  oosDsr: number;
+  isTrades: number;
+  oosTrades: number;
+  isReturnPercent?: number;
+  oosReturnPercent?: number;
+  oosSharpeRatio?: number;
+  reasons: string[];
+}
+
+export interface CounterfactualReplayResult {
+  ok?: boolean;
+  candlesUsed?: number;
+  baselineSummary: BacktestSummary;
+  candidateSummary: BacktestSummary;
+  baselineZones?: Record<string, number>;
+  candidateZones?: Record<string, number>;
+  deltas: {
+    returnDeltaPercent: number;
+    netPnlDeltaUSD?: number;
+    sharpeDelta: number;
+    dsrDelta?: number;
+    drawdownDeltaPercent: number;
+    winRateDelta: number;
+    profitFactorDelta?: number;
+    tradesDelta: number;
+  };
+  ledgerComparison?: {
+    windowStartMs: number;
+    windowEndMs: number;
+    realTradesInWindow: number;
+    realNetPnlUSD: number;
+    realWinRate: number;
+    counterfactualNetPnlUSD: number;
+    counterfactualVsRealDeltaUSD: number;
+  } | null;
+}
+
 export interface GeneticIndividual {
   id: string;
   generation: number;
@@ -550,6 +616,7 @@ export interface GeneticIndividual {
   rank: number;
   isSurvivor: boolean;
   isBaselineSeed?: boolean;
+  wfoGate?: WfoDsrGateResult;
 }
 
 export interface GeneticConfig {
@@ -597,6 +664,8 @@ export interface GeneticOptimizationResult {
   baselineStrategyId?: string;
   baselineStrategyName?: string;
   baselineIndividual?: GeneticIndividual;
+  wfoGate?: WfoDsrGateResult;
+  counterfactualReplay?: CounterfactualReplayResult;
   baselineComparison?: {
     returnDelta: number;
     sharpeDelta: number;

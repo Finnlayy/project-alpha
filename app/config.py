@@ -67,6 +67,9 @@ class Settings:
 
     # --- Mode: 'paper' (default) or 'live' ---
     execution_mode: str = "paper"
+    # Real order submission is opt-in per deployment, separate from UI mode.
+    live_trading_enabled: bool = False
+    live_credentials_verified: bool = False
 
     # --- Endpoints ---
     spot_rest: str = "https://api.kraken.com"
@@ -91,6 +94,10 @@ class Settings:
     # --- Execution ---
     min_poll_seconds: float = 5.0
     initial_paper_balance_usd: float = 10000.0
+    # Fees model the CURRENT maker tier of the account this would trade on. When
+    # volume grows past a Kraken tier, this rate moves with it instead of
+    # silently understating every trade (paper and live use the same field).
+    fee_rate: float = 0.0016
     base_budget_usd: float = 100.0  # per M8 instance, per blueprint example
     live_order_2fa: bool = True
 
@@ -116,9 +123,11 @@ def load_settings() -> Settings:
     settings.spot.api_secret = _env("KRAKEN_SPOT_PRIVATE_KEY") or _env("KRAKEN_PRIVATE_KEY")
     settings.futures.api_key = _env("KRAKEN_FUTURES_API_KEY") or _env("KRAKEN_PRO_API_KEY")
     settings.futures.api_secret = _env("KRAKEN_FUTURES_PRIVATE_KEY") or _env("KRAKEN_PRO_PRIVATE_KEY")
-    settings.execution_mode = _env("ALPHA_EXECUTION_MODE", "paper").lower()
-    if settings.execution_mode not in ("paper", "live"):
-        settings.execution_mode = "paper"
+    settings.live_trading_enabled = _env("ALPHA_LIVE_TRADING_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    # Environment variables may never auto-arm real orders. A process restart
+    # always returns to paper; authenticated key validation is required again.
+    settings.execution_mode = "paper"
+    settings.live_credentials_verified = False
     settings.db_path = _env("ALPHA_DB_PATH", settings.db_path)
     settings.rp_id = _env("ALPHA_RP_ID", settings.rp_id)
     origins = _env("ALPHA_ALLOWED_ORIGINS", "")
@@ -128,7 +137,11 @@ def load_settings() -> Settings:
     settings.default_interval = _env_int("ALPHA_DEFAULT_INTERVAL", settings.default_interval)
     settings.min_poll_seconds = _env_float("ALPHA_MIN_POLL_SECONDS", settings.min_poll_seconds)
     settings.initial_paper_balance_usd = _env_float("ALPHA_PAPER_BALANCE", settings.initial_paper_balance_usd)
+    settings.fee_rate = _env_float("ALPHA_FEE_RATE", settings.fee_rate)
     settings.base_budget_usd = _env_float("ALPHA_BASE_BUDGET", settings.base_budget_usd)
+    spot_rest = _env("KRAKEN_SPOT_REST_URL", "").strip()
+    if spot_rest:
+        settings.spot_rest = spot_rest
     settings.telegram_token = _env("TELEGRAM_BOT_TOKEN")
     settings.telegram_chat_id = _env("TELEGRAM_CHAT_ID")
     return settings

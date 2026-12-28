@@ -7,6 +7,17 @@ export default defineConfig(() => {
   return {
     build: {
       outDir: 'dist',
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return;
+            if (id.includes('/node_modules/recharts/') || id.includes('/node_modules/victory-') || id.includes('/node_modules/d3-')) return 'charts';
+            if (id.includes('/node_modules/firebase/') || id.includes('/node_modules/@firebase/')) return 'firebase';
+            if (id.includes('/node_modules/motion/') || id.includes('/node_modules/framer-motion/')) return 'motion';
+            if (id.includes('/node_modules/react/') || id.includes('/node_modules/react-dom/') || id.includes('/node_modules/scheduler/')) return 'react-vendor';
+          },
+        },
+      },
     },
     plugins: [react(), tailwindcss()],
     resolve: {
@@ -17,6 +28,8 @@ export default defineConfig(() => {
     server: {
       host: '0.0.0.0',
       port: 3000,
+      // Accept the Arena live-preview proxy host as well as localhost.
+      allowedHosts: true,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify: file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
@@ -36,6 +49,7 @@ export default defineConfig(() => {
     preview: {
       host: '0.0.0.0',
       port: 3000,
+      allowedHosts: true,
       proxy: {
         '/api': {
           target: process.env.VITE_API_PROXY || 'http://127.0.0.1:8000',

@@ -124,4 +124,62 @@ export function registerQuantTools(server: McpServer, client: AlphaClient) {
       }
     }
   );
+
+  // ---------- M8 EOD status & budgets ----------
+  server.registerTool(
+    "alpha_quant_m8_eod_status",
+    {
+      description:
+        "Get persisted M8 isolated strategy budgets, EOD low-PF streaks, RETIRED shadow countdowns, and vault sweep totals.",
+    },
+    async () => {
+      try {
+        const data = await client.get("/api/quant/m8/eod-status");
+        return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+      } catch (e: any) {
+        return { content: [{ type: "text", text: `Error: ${e.message}` }], isError: true };
+      }
+    }
+  );
+
+  // ---------- Vault ledger ----------
+  server.registerTool(
+    "alpha_vault_ledger",
+    {
+      description:
+        "Inspect the vault_ledger table showing profit sweeps from winning trades and total retained vs swept capital.",
+      inputSchema: {
+        strategyId: z.string().optional().describe("Optional strategy instance ID filter"),
+        limit: z.number().int().default(50).describe("Max entries to return"),
+      },
+    },
+    async ({ strategyId, limit }) => {
+      try {
+        const data = await client.get("/api/vault/ledger", { strategyId, limit });
+        return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+      } catch (e: any) {
+        return { content: [{ type: "text", text: `Error: ${e.message}` }], isError: true };
+      }
+    }
+  );
+
+  // ---------- Leaderboard history ----------
+  server.registerTool(
+    "alpha_leaderboard_history",
+    {
+      description:
+        "Inspect persisted leaderboard snapshots over time for rank deltas and first promotion timestamps.",
+      inputSchema: {
+        limit: z.number().int().default(50).describe("Max snapshot rows to return"),
+      },
+    },
+    async ({ limit }) => {
+      try {
+        const data = await client.get("/api/leaderboard/history", { limit });
+        return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+      } catch (e: any) {
+        return { content: [{ type: "text", text: `Error: ${e.message}` }], isError: true };
+      }
+    }
+  );
 }

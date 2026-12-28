@@ -1,0 +1,6 @@
+{
+  "source_url": "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=60",
+  "fetched_at": "2026-12-15T06:59:07Z",
+  "sha256": "1fb67af909918dbfe5173ab86988bfafc1d6572592dc9558b1e9d82efbdf610f",
+  "bytes": 59881
+}
