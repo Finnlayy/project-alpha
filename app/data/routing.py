@@ -108,10 +108,12 @@ def _clean(rows: List[Dict[str, Any]], interval: int) -> List[Dict[str, Any]]:
 
 # --------------------------------------------------------------------- providers
 def fetch_kraken(client: httpx.Client, pair: str, interval: int, limit: int) -> List[Dict[str, Any]]:
-    base, quote = _pair_parts(pair)
-    native = f"{base}{quote}"
-    if base == "BTC":
-        native = f"X{base}Z{quote}" if quote == "USD" else f"X{base}{quote}"
+    from app.kraken.spot_client import KrakenSpotClient, PairUnbound
+
+    try:
+        native = KrakenSpotClient.pair_to_native(pair)
+    except PairUnbound:
+        return []
     if interval not in KRAKEN_INTERVALS:
         interval = 60
     url = f"https://api.kraken.com/0/public/OHLC?pair={native}&interval={interval}"
@@ -119,6 +121,9 @@ def fetch_kraken(client: httpx.Client, pair: str, interval: int, limit: int) -> 
     if res.status_code != 200:
         raise RuntimeError(f"HTTP {res.status_code}")
     doc: Dict[str, Any] = res.json()
+    errors = doc.get("error") or []
+    if errors:
+        raise RuntimeError("; ".join(str(item) for item in errors))
     result = doc.get("result") or {}
     keys = [k for k in result if k != "last"]
     if not keys:

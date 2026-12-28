@@ -1,3 +1,9 @@
+# Trace cros-ltcusd-955960103 (paper CROSS_BOOK): pair_to_native binds LTC/USD
+# only from the live GET https://api.kraken.com/0/public/AssetPairs?pair=LTCUSD
+# when no catalog is injected. The only accepted row is key XLTCZUSD, altname
+# LTCUSD, wsname LTC/USD, base XLTC, quote ZUSD, status online. XLTUSD is
+# rejected. Zero or multiple exact hits raise PairUnbound so that worker stays
+# paused. This file does not place orders and does not init or reset paper state.
 """
 Real Kraken Spot REST client (public + private).
 
@@ -17,6 +23,7 @@ raw secret string, or omitting the nonce from the body) yields EAPI:Invalid key.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import threading
@@ -34,6 +41,50 @@ class KrakenError(RuntimeError):
         super().__init__(error)
         self.http_status = http_status
         self.errors = errors or []
+
+
+class PairUnbound(KrakenError):
+    """Lookup was not one exact pair. No substitute pair is returned.
+
+    Paper CROSS_BOOK worker cros-ltcusd-955960103 stays paused.
+    """
+
+def decode_api_secret(secret_b64: str, label: str) -> bytes:
+    """Strictly decode a Kraken API secret into raw HMAC key bytes.
+
+    Kraken stores both Spot and Futures private keys base64-encoded, and both
+    signing schemes require the *decoded* bytes as the HMAC key. Python's
+    ``base64.b64decode`` is deliberately forgiving — it silently discards
+    characters outside the alphabet and, critically, maps ``""`` and
+    whitespace-only strings to ``b""``. Signing with an empty key still yields
+    a well-formed 88-character base64 signature, so a missing or malformed
+    secret would otherwise fail *open*: the request is dispatched and the
+    exchange answers ``EAPI:Invalid key`` with no local indication of the
+    misconfiguration.
+
+    Per the fail-closed rule this decoder raises ``KrakenError`` instead:
+
+    * empty / whitespace-only secret      -> rejected
+    * not strict standard base64          -> rejected
+    * decodes to zero bytes               -> rejected
+
+    Surrounding whitespace is stripped first so that a secret pasted with a
+    trailing newline still works.
+    """
+    if not isinstance(secret_b64, str) or not secret_b64.strip():
+        raise KrakenError(
+            f"Kraken {label} API secret is empty — refusing to sign (fail-closed). "
+            f"Set the corresponding *_PRIVATE_KEY environment variable."
+        )
+    try:
+        key = base64.b64decode(secret_b64.strip(), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise KrakenError(f"Kraken {label} API secret is not valid base64: {exc}") from exc
+    if not key:
+        raise KrakenError(
+            f"Kraken {label} API secret decodes to zero bytes — refusing to sign (fail-closed)."
+        )
+    return key
 
 
 class KrakenSpotClient:
@@ -70,10 +121,7 @@ class KrakenSpotClient:
           path=/0/private/AddOrder
           → 4/dpxb3iT4tp/ZCVEwSnEsLxx0bqyhLpdfOpc6fn7OR8+UClSV5n9E6aSS8MPtnRfp32bAb0nmbRn6H8ndwLUQ==
         """
-        try:
-            secret = base64.b64decode(secret_b64)
-        except Exception as exc:
-            raise KrakenError(f"Spot API secret is not valid base64: {exc}")
+        secret = decode_api_secret(secret_b64, "Spot")
         sha256 = hashlib.sha256((nonce + post_data).encode("utf-8")).digest()
         mac = hmac.new(secret, api_path.encode("utf-8") + sha256, hashlib.sha512)
         return base64.b64encode(mac.digest()).decode("utf-8")
@@ -86,6 +134,10 @@ class KrakenSpotClient:
         private: bool = False,
     ) -> Dict[str, Any]:
         headers: Dict[str, str] = {}
+        # Read the configured host on every call. The default is the public
+        # Kraken host; a deployment can point KRAKEN_SPOT_REST_URL elsewhere
+        # without rebuilding the client.
+        self.base = (self.settings.spot_rest or "https://api.kraken.com").rstrip("/")
         url = self.base + api_path
         data: Optional[str] = None
 
@@ -263,24 +315,168 @@ class KrakenSpotClient:
         return self._request("POST", "/0/private/TradesHistory", params, private=True)
 
     # ------------------------------------------------------------------ util
-    _BASE = {"BTC": "XBT", "DOGE": "XDG", "LTC": "XLT", "XETH": "ETH"}
+    # LTC is not in this map. The old LTC -> XLT entry made LTC/USD into XLTUSD.
+    _BASE = {"BTC": "XBT", "DOGE": "XDG", "XETH": "ETH"}
     _QUOTE = {"USD": "USD", "EUR": "ZEUR", "GBP": "ZGBP", "JPY": "ZJPY"}
 
+    # Acceptance rule for the live AssetPairs row. Not a stand-in catalog.
+    _LTC_SPOT_ROW = {
+        "key": "XLTCZUSD",
+        "altname": "LTCUSD",
+        "wsname": "LTC/USD",
+        "base": "XLTC",
+        "quote": "ZUSD",
+        "status": "online",
+    }
+    _LTC_SPOT_FIELDS = ("key", "altname", "wsname", "base", "quote", "status")
+    _REJECTED_SPOT_KEYS = frozenset({"XLTUSD"})
+    _LTC_SPOT_ASSET_PAIRS_URL = "https://api.kraken.com/0/public/AssetPairs"
+    _LTC_SPOT_ASSET_PAIRS_PARAMS = {"pair": "LTCUSD"}
+
     @staticmethod
-    def pair_to_native(symbol: str) -> str:
+    def _get_public_json(url: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Public GET only. No API key and no order endpoint."""
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.get(url, params=params or None)
+        except httpx.HTTPError as exc:
+            raise PairUnbound(
+                "LTC/USD live spot lookup failed; paper worker cros-ltcusd-955960103 stays paused"
+            ) from exc
+        try:
+            payload = resp.json()
+        except Exception as exc:
+            raise PairUnbound(
+                "LTC/USD live spot lookup was not JSON; paper worker cros-ltcusd-955960103 stays paused"
+            ) from exc
+        if resp.status_code != 200 or not isinstance(payload, dict):
+            raise PairUnbound(
+                "LTC/USD live spot lookup was not one exact row; paper worker cros-ltcusd-955960103 stays paused"
+            )
+        return payload
+
+    @staticmethod
+    def _rows_from_asset_pairs(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Keep only the confirmed AssetPairs fields from result[key]."""
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            return []
+        rows: List[Dict[str, Any]] = []
+        for key, info in result.items():
+            if not isinstance(key, str) or not isinstance(info, dict):
+                continue
+            row: Dict[str, Any] = {"key": key}
+            for field in KrakenSpotClient._LTC_SPOT_FIELDS:
+                if field == "key":
+                    continue
+                value = info.get(field, "")
+                row[field] = value if isinstance(value, str) else ""
+            rows.append(row)
+        return rows
+
+    @staticmethod
+    def _fetch_ltc_spot_rows() -> List[Dict[str, Any]]:
+        payload = KrakenSpotClient._get_public_json(
+            KrakenSpotClient._LTC_SPOT_ASSET_PAIRS_URL,
+            dict(KrakenSpotClient._LTC_SPOT_ASSET_PAIRS_PARAMS),
+        )
+        errors = payload.get("error") or []
+        if errors:
+            raise PairUnbound(
+                "LTC/USD live spot lookup returned an error; paper worker cros-ltcusd-955960103 stays paused"
+            )
+        return KrakenSpotClient._rows_from_asset_pairs(payload)
+
+    @staticmethod
+    def _exact_ltc_spot_hits(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Rows that equal the confirmed LTC/USD AssetPairs identity."""
+        confirmed = KrakenSpotClient._LTC_SPOT_ROW
+        hits: List[Dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("key", "")).upper()
+            if key in KrakenSpotClient._REJECTED_SPOT_KEYS:
+                continue
+            if all(str(row.get(field, "")) == confirmed[field] for field in KrakenSpotClient._LTC_SPOT_FIELDS):
+                hits.append(row)
+        return hits
+
+    @staticmethod
+    def _ltc_usd_spot_request(symbol: str) -> bool:
+        token = (symbol or "").strip().upper()
+        base, _, quote = (symbol or "").partition("/")
+        return token in {"LTC/USD", "LTCUSD", "XLTCZUSD"} or (
+            base.strip().upper() == "LTC" and quote.strip().upper() == "USD"
+        )
+
+    @staticmethod
+    def _bind_ltc_spot(symbol: str, rows: List[Dict[str, Any]]) -> str:
+        """Return XLTCZUSD only when exactly one confirmed row is in rows.
+
+        rows is the live book or a test catalog. There is no one-row default.
+        XLTUSD is never returned.
+        """
+        token = (symbol or "").strip().upper()
+        if token in {"XLTUSD", "XLT/USD"}:
+            raise PairUnbound(
+                "rejected XLTUSD; paper worker cros-ltcusd-955960103 stays paused"
+            )
+        if not KrakenSpotClient._ltc_usd_spot_request(symbol):
+            raise PairUnbound(
+                "LTC spot lookup had no exact LTC/USD row; paper worker cros-ltcusd-955960103 stays paused"
+            )
+        hits = KrakenSpotClient._exact_ltc_spot_hits(rows)
+        if len(hits) != 1:
+            raise PairUnbound(
+                f"LTC/USD spot lookup hit {len(hits)} rows; paper worker cros-ltcusd-955960103 stays paused"
+            )
+        key = str(hits[0].get("key", ""))
+        if key != "XLTCZUSD":
+            raise PairUnbound(
+                "LTC/USD spot row was not XLTCZUSD; paper worker cros-ltcusd-955960103 stays paused"
+            )
+        return key
+
+    @staticmethod
+    def pair_to_native(symbol: str, rows: Optional[List[Dict[str, Any]]] = None) -> str:
         """'BTC/USD' -> 'XBTUSD', 'ETH/EUR' -> 'ETHZEUR'.
 
         Simplified pair names accepted by the v0 public/private REST API.
         (WebSocket v2 wants the canonical 'BTC/USD' form instead.)
+
+        LTC/USD is bound only when the live AssetPairs book (or an injected
+        catalog) has one exact XLTCZUSD row. XLTUSD is rejected. No catalog
+        means GET AssetPairs?pair=LTCUSD. Zero or multiple exact hits raise
+        PairUnbound.
         """
-        base, _, quote = symbol.partition("/")
-        b = KrakenSpotClient._BASE.get(base.upper(), base.upper())
-        q = KrakenSpotClient._QUOTE.get(quote.upper(), quote.upper())
-        return b + q
+        token = (symbol or "").strip().upper()
+        base, _, quote = (symbol or "").partition("/")
+        base_u = base.strip().upper()
+        quote_u = quote.strip().upper()
+        if base_u == "XLT" or token in {"XLTUSD", "XLT/USD"}:
+            raise PairUnbound(
+                "rejected XLTUSD; paper worker cros-ltcusd-955960103 stays paused"
+            )
+        if base_u == "LTC" or token in {"LTC/USD", "LTCUSD", "XLTCZUSD"}:
+            if not KrakenSpotClient._ltc_usd_spot_request(symbol):
+                raise PairUnbound(
+                    "LTC spot lookup had no exact LTC/USD row; paper worker cros-ltcusd-955960103 stays paused"
+                )
+            catalog = rows if rows is not None else KrakenSpotClient._fetch_ltc_spot_rows()
+            return KrakenSpotClient._bind_ltc_spot(symbol, catalog)
+        b = KrakenSpotClient._BASE.get(base_u, base_u)
+        q = KrakenSpotClient._QUOTE.get(quote_u, quote_u)
+        native = b + q
+        if native.upper() == "XLTUSD":
+            raise PairUnbound(
+                "rejected XLTUSD; paper worker cros-ltcusd-955960103 stays paused"
+            )
+        return native
 
     _NATIVE_QUOTES = {"USD": "USD", "ZEUR": "EUR", "ZGBP": "GBP", "ZJPY": "JPY"}
     _NATIVE_TO_USER = {
-        "XBT": "BTC", "XXBT": "BTC", "XDG": "DOGE", "XLT": "LTC",
+        "XBT": "BTC", "XXBT": "BTC", "XDG": "DOGE",
         "XETH": "ETH", "XXRP": "XRP", "XLTC": "LTC", "XXLM": "XLM",
         "ZUSD": "USD", "ZEUR": "EUR", "ZGBP": "GBP", "ZJPY": "JPY",
     }

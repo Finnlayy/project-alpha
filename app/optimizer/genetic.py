@@ -11,6 +11,8 @@ Real genetic walk-forward optimizer + WFO/DSR gate + counterfactual replay.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import random
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -21,6 +23,70 @@ from app.backtest.engine import BacktestConfig, run_backtest
 from app.execution.AutopsyProcessor import classify_autopsy_zone
 from app.optimizer.fitness import evaluate_cadence, evaluate_fitness
 from app.strategies.base import Strategy
+
+
+
+def _genome_id(genes: Dict[str, Any]) -> str:
+    payload = json.dumps(genes, sort_keys=True, separators=(",", ":"), default=str)
+    return "g-" + hashlib.sha256(payload.encode()).hexdigest()[:12]
+
+
+def _summary_metric(summary: Optional[Dict[str, Any]], key: str):
+    """Return a computed summary number, or None when that field was not computed."""
+    if not isinstance(summary, dict) or key not in summary:
+        return None
+    value = summary[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
+def _population_row(
+    genes: Dict[str, Any],
+    result: Any,
+    fitness_detail: Optional[Dict[str, Any]],
+    rank: int,
+    best_fitness: float,
+) -> Dict[str, Any]:
+    summary = result.summary if result is not None and getattr(result, "ok", False) else None
+    score = None
+    rejection = None
+    if isinstance(fitness_detail, dict):
+        if "fitnessScore" in fitness_detail:
+            score = fitness_detail.get("fitnessScore")
+            rejection = fitness_detail.get("rejectionReason")
+    robustness = None
+    if isinstance(score, (int, float)) and not isinstance(score, bool) and best_fitness > 0:
+        robustness = round(100.0 * (float(score) / best_fitness), 1)
+    return {
+        "id": _genome_id(genes),
+        "rank": rank,
+        "genes": genes,
+        "fitness": score,
+        "inSampleSummary": summary,
+        "outOfSampleSummary": None,
+        "overallReturn": _summary_metric(summary, "totalReturnPercent"),
+        "overallDrawdown": _summary_metric(summary, "maxDrawdownPercent"),
+        "sharpeRatio": _summary_metric(summary, "sharpeRatio"),
+        "winRate": _summary_metric(summary, "winRate"),
+        "tradesCount": _summary_metric(summary, "totalTrades"),
+        "robustnessIndex": robustness,
+        "rejectionReason": rejection if isinstance(rejection, str) else None,
+    }
+
+
+def _population_note(rows: List[Dict[str, Any]]) -> Optional[str]:
+    if not rows:
+        return None
+    scores = [row.get("fitness") for row in rows]
+    if any(isinstance(score, (int, float)) and not isinstance(score, bool) and score > 0 for score in scores):
+        return None
+    if not scores or not all(score == 0 or score == 0.0 for score in scores):
+        return None
+    reasons = [row.get("rejectionReason") for row in rows]
+    if reasons and all(isinstance(reason, str) and "TRADE STARVATION" in reason for reason in reasons):
+        return "Every genome scored fitness 0 because each in-sample backtest had fewer than 30 trades."
+    return None
 
 
 def _non_dominated(items: List[Tuple[float, float, float]]) -> List[int]:
@@ -406,7 +472,10 @@ class GeneticOptimizer:
                 "outOfSampleSummary": oos_summary,
                 "wfoGate": gate,
                 "robustnessIndex": round(100.0 * (f["fitnessScore"] / best_fit_ref) if best_ever["fitness"] > 0 else 0.0, 1),
+                "rejectionReason": f.get("rejectionReason") if isinstance(f.get("rejectionReason"), str) else None,
             })
+
+        population_note = _population_note(pop_payload)
 
         return {
             "ok": True,
@@ -423,6 +492,7 @@ class GeneticOptimizer:
             "history": generation_history,
             "bestIndividual": best_payload,
             "population": pop_payload,
+            "populationNote": population_note,
             "survivors": survivors_list,
             "paretoFront": pareto,
             "counterfactualReplay": counterfactual,

@@ -1,3 +1,4 @@
+// Inserting a generated strategy sends a registry strategyType, or shows an error and does not call create.
 import { useState, useEffect } from "react";
 import { 
   Sparkles, Bot, AlertTriangle, Lightbulb, Check, ChevronRight, 
@@ -5,6 +6,30 @@ import {
   Sliders, FileCode, CheckCircle2, ShieldCheck, Zap
 } from "lucide-react";
 import { TradingStrategy, AuditReport, TweakedStrategyResult } from "../types";
+
+type RegistryTemplateResponse = {
+  templates?: Array<{ strategyType?: unknown }>;
+};
+
+function registryTypesFrom(body: unknown): string[] {
+  if (body === null || typeof body !== "object") return [];
+  const templates = (body as RegistryTemplateResponse).templates;
+  if (!Array.isArray(templates)) return [];
+  const types: string[] = [];
+  for (const item of templates) {
+    if (item && typeof item.strategyType === "string" && item.strategyType.length > 0 && !types.includes(item.strategyType)) {
+      types.push(item.strategyType);
+    }
+  }
+  return types;
+}
+
+function chosenRegistryType(known: readonly string[], candidates: Array<unknown>): string {
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && known.includes(candidate)) return candidate;
+  }
+  return "";
+}
 
 interface AIReviewerProps {
   currentStrategy?: TradingStrategy | null;
@@ -39,6 +64,25 @@ export default function AIReviewer({
   const [customTweakNote, setCustomTweakNote] = useState("");
   const [applySuccessMsg, setApplySuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [registryTypes, setRegistryTypes] = useState<string[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadRegistryTypes = async (): Promise<void> => {
+      try {
+        const res = await fetch("/api/strategies/templates");
+        if (!res.ok || cancelled) return;
+        const body: unknown = await res.json();
+        if (!cancelled) setRegistryTypes(registryTypesFrom(body));
+      } catch {
+        if (!cancelled) setRegistryTypes([]);
+      }
+    };
+    void loadRegistryTypes();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const suggestions = [
     "Hybrid MACD Momentum + RSI oversold filter",
@@ -182,23 +226,36 @@ export default function AIReviewer({
       if (onReloadStrategies) await onReloadStrategies();
       setTimeout(() => setApplySuccessMsg(null), 3500);
     } catch (err) {
-      console.error("Failed to apply tweaks:", err);
+      const message = err instanceof Error ? err.message : String(err);
+      setErrorMsg(message);
     }
   };
 
   // Save tweaked strategy as a new strategy entry
-  const handleSaveTweaksAsNew = () => {
+  const handleSaveTweaksAsNew = async () => {
     if (!tweakedResult) return;
-    onInsertGeneratedStrategy({
-      name: tweakedResult.name,
-      description: tweakedResult.description,
-      assetPair: tweakedResult.assetPair,
-      interval: tweakedResult.interval,
-      parameters: tweakedResult.parameters,
-      code: tweakedResult.code
-    });
-    setApplySuccessMsg("✅ Tweaked version saved as a new strategy!");
-    setTimeout(() => setApplySuccessMsg(null), 3500);
+    setErrorMsg(null);
+    const strategyType = chosenRegistryType(registryTypes, [currentStrategy?.strategyType]);
+    if (!strategyType) {
+      setErrorMsg("Select a strategy with a registry type before saving a new copy. The request was not sent.");
+      return;
+    }
+    try {
+      await onInsertGeneratedStrategy({
+        name: tweakedResult.name,
+        description: tweakedResult.description,
+        strategyType,
+        assetPair: tweakedResult.assetPair,
+        interval: tweakedResult.interval,
+        parameters: tweakedResult.parameters,
+        code: tweakedResult.code
+      });
+      setApplySuccessMsg("✅ Tweaked version saved as a new strategy!");
+      setTimeout(() => setApplySuccessMsg(null), 3500);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setErrorMsg(message);
+    }
   };
 
   return (
@@ -369,9 +426,22 @@ export default function AIReviewer({
 
                 <button
                   onClick={() => {
-                    onInsertGeneratedStrategy(aiResult);
-                    setAiResult(null);
-                    setPrompt("");
+                    setErrorMsg(null);
+                    const resultType = aiResult !== null && typeof aiResult === "object"
+                      ? (aiResult as { strategyType?: unknown }).strategyType
+                      : undefined;
+                    const strategyType = chosenRegistryType(registryTypes, [resultType, currentStrategy?.strategyType]);
+                    if (!strategyType) {
+                      setErrorMsg("This generated strategy has no registry type. Select one on the current strategy before inserting. The request was not sent.");
+                      return;
+                    }
+                    void Promise.resolve(onInsertGeneratedStrategy({ ...aiResult, strategyType })).then(() => {
+                      setAiResult(null);
+                      setPrompt("");
+                    }).catch((err: unknown) => {
+                      const message = err instanceof Error ? err.message : String(err);
+                      setErrorMsg(message);
+                    });
                   }}
                   className="w-full bg-emerald-500 hover:bg-emerald-400 text-black py-2 rounded text-xs font-mono font-bold flex items-center justify-center space-x-1.5 transition-all"
                 >

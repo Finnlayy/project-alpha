@@ -1,3 +1,4 @@
+# instances.code stores user source. update_instance_columns writes only the named fields and never status.
 """
 Real DuckDB-backed data lake.
 
@@ -12,16 +13,41 @@ Tables:
   paper_accounts(mode, balance_usd, updated_at)
 
 Everything is real persistence — no in-memory pretend state.
+
+A cross-book flatten records the quantity closed on both legs together. That
+quantity is the full open quantity, or the same shortfall on both legs and
+never more than half the open quantity. The residual open quantity is the
+original open minus those closes. A zero close is not stored. This store does
+not pick a pair, invent a lot step, or send a live order. The paper worker
+flattens only when the open gap is at or under 0.0031.
 """
 from __future__ import annotations
 
 import json
 import threading
 import time
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 
 import duckdb
 import pyarrow as pa
+
+
+def _iso_ts(value: Any) -> Optional[str]:
+    """Serialize DuckDB candle ts (unix seconds, ms, or ISO text) for the dashboard."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if n <= 0:
+        return None
+    if n > 1e12:
+        n = n / 1000.0
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(n)))
 
 
 SCHEMA = """
@@ -135,7 +161,38 @@ CREATE TABLE IF NOT EXISTS agent_instances (
     linked_at BIGINT,
     PRIMARY KEY (agent_id, instance_id)
 );
+CREATE TABLE IF NOT EXISTS effect_dedup (
+    effect_hash VARCHAR PRIMARY KEY,
+    instance_id VARCHAR,
+    symbol VARCHAR,
+    action VARCHAR,
+    payload_json VARCHAR,
+    created_at BIGINT
+);
 """
+
+
+def _decode_effect_payload(payload_json: str) -> Dict[str, Any]:
+    try:
+        payload = json.loads(payload_json)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("corrupt cross-book effect payload") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError("corrupt cross-book effect payload")
+    return payload
+
+
+def _effect_base_qty(payload: Dict[str, Any]) -> Decimal:
+    raw = payload.get("base_qty")
+    if isinstance(raw, bool) or raw is None:
+        raise RuntimeError("cross-book effect base quantity is missing")
+    try:
+        number = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise RuntimeError("cross-book effect base quantity is unreadable") from exc
+    if not number.is_finite() or number <= 0:
+        raise RuntimeError("cross-book effect base quantity is not positive")
+    return number
 
 
 class DataLake:
@@ -147,6 +204,8 @@ class DataLake:
 
         if "program_json" not in columns("instances"):
             self._conn.execute("ALTER TABLE instances ADD COLUMN program_json VARCHAR")
+        if "code" not in columns("instances"):
+            self._conn.execute("ALTER TABLE instances ADD COLUMN code VARCHAR")
         if "program_json" not in columns("agents"):
             self._conn.execute("ALTER TABLE agents ADD COLUMN program_json VARCHAR")
         inst_cols = columns("instances")
@@ -245,10 +304,31 @@ class DataLake:
         """rows: {time (epoch s), open, high, low, close, volume}."""
         if not rows:
             return 0
-        data = [(symbol, interval_min, int(r["time"]), float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), float(r.get("volume", 0.0))) for r in rows]
+        table = pa.Table.from_pylist([
+            {
+                "symbol": symbol,
+                "interval_min": int(interval_min),
+                "ts": int(r["time"]),
+                "open": float(r["open"]),
+                "high": float(r["high"]),
+                "low": float(r["low"]),
+                "close": float(r["close"]),
+                "volume": float(r.get("volume", 0.0)),
+            }
+            for r in rows
+        ])
         with self._lock:
-            self._conn.executemany("INSERT OR REPLACE INTO candles VALUES (?,?,?,?,?,?,?,?)", data)
-        return len(data)
+            # A cursor is required: fetchone() elsewhere can leave this connection
+            # with an unfinished result, and register() refuses to run in that state.
+            cur = self._conn.cursor()
+            try:
+                cur.register("_candle_upsert", table)
+                cur.execute(
+                    "INSERT OR REPLACE INTO candles SELECT symbol, interval_min, ts, open, high, low, close, volume FROM _candle_upsert"
+                ).fetchall()
+            finally:
+                cur.close()
+        return len(rows)
 
     def fetch_candles(self, symbol: str, interval_min: int, limit: int = 1000, since_ts: Optional[int] = None) -> List[Dict[str, Any]]:
         q = "SELECT ts, open, high, low, close, volume FROM candles WHERE symbol=? AND interval_min=?"
@@ -273,8 +353,8 @@ class DataLake:
                    (id, strategy_type, name, symbol, interval_min, mode, status,
                     params_json, created_at, stopped_at, stop_reason, initial_balance,
                     genome_source, description, program_json,
-                    ranked_name, ranked_name_at, ranked_rank)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ranked_name, ranked_name_at, ranked_rank, code)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 [
                     inst["id"], inst.get("strategy_type", ""), inst.get("name", ""), inst.get("symbol", ""),
                     int(inst.get("interval_min") or 15), inst.get("mode", "paper"), inst.get("status", "active"),
@@ -286,8 +366,40 @@ class DataLake:
                     # a minted leaderboard name is permanent once assigned
                     inst.get("ranked_name"), inst.get("ranked_name_at"),
                     inst.get("ranked_rank"),
+                    inst.get("code"),
                 ],
             )
+
+    # Columns a strategy edit may change. status is intentionally absent: a stale
+    # snapshot must not roll a resumed worker back to paused.
+    _INSTANCE_EDIT_COLUMNS = {
+        "name": "name",
+        "symbol": "symbol",
+        "interval_min": "interval_min",
+        "mode": "mode",
+        "description": "description",
+        "code": "code",
+        "params": "params_json",
+    }
+
+    def update_instance_columns(self, instance_id: str, changes: Dict[str, Any]) -> None:
+        """UPDATE only the columns in `changes`. Unknown keys raise."""
+        if not changes:
+            return
+        assignments: List[str] = []
+        values: List[Any] = []
+        for key, value in changes.items():
+            column = self._INSTANCE_EDIT_COLUMNS.get(key)
+            if column is None:
+                raise ValueError(f"refusing to write instances column for {key!r}")
+            if key == "params":
+                value = json.dumps(value)
+            assignments.append(f"{column}=?")
+            values.append(value)
+        values.append(instance_id)
+        sql = "UPDATE instances SET " + ", ".join(assignments) + " WHERE id=?"
+        with self._lock:
+            self._conn.execute(sql, values)
 
     # ------------------------------------------------------------ order tickets
     def add_order_ticket(self, ticket_id: str, instance_id: str, mode: str,
@@ -428,11 +540,17 @@ class DataLake:
             cols = ("id", "strategy_type", "name", "symbol", "interval_min", "mode", "status",
                     "params_json", "created_at", "stopped_at", "stop_reason", "initial_balance",
                     "genome_source", "description", "program_json", "ranked_name",
-                    "ranked_name_at", "ranked_rank")
+                    "ranked_name_at", "ranked_rank", "code")
             d = dict(zip(cols, row))
         d["params"] = json.loads(d.pop("params_json") or "{}")
         raw = d.pop("program_json", None)
         d["program"] = json.loads(raw) if raw else None
+        stored_code = d.get("code")
+        if stored_code is not None and not isinstance(stored_code, str):
+            raise ValueError(
+                f"instances.code must be a string or NULL, got {type(stored_code).__name__}"
+            )
+        d["code"] = stored_code
         return d
 
     # ------------------------------------------------------------------- trades
@@ -814,6 +932,89 @@ class DataLake:
             ).fetchone()
         return self._row_to_agent(row) if row else None
 
+    # ----------------------------------------------------------- effect dedup
+    def effect_exists(self, effect_hash: str) -> bool:
+        with self._lock:
+            return self._effect_exists_locked(effect_hash)
+
+    def _effect_exists_locked(self, effect_hash: str) -> bool:
+        row = self._conn.execute("SELECT 1 FROM effect_dedup WHERE effect_hash=?", [effect_hash]).fetchone()
+        return row is not None
+
+    def claim_effect(self, effect_hash: str, instance_id: str, symbol: str, action: str, payload_json: str) -> bool:
+        """Insert the effect once. False means this exact effect was already claimed."""
+        with self._lock:
+            if self._effect_exists_locked(effect_hash):
+                return False
+            self._conn.execute(
+                "INSERT INTO effect_dedup VALUES (?,?,?,?,?,?)",
+                [effect_hash, instance_id, symbol, action, payload_json, int(time.time() * 1000)],
+            )
+            return True
+
+    def commit_cross_flatten(self, effect_hash: str, instance_id: str, symbol: str, payload_json: str, trade: Dict[str, Any]) -> bool:
+        """Persist the flatten trade and its effect together. False if the effect was already claimed."""
+        with self._lock:
+            if self._effect_exists_locked(effect_hash):
+                return False
+            self.add_trade(trade)
+            self._conn.execute(
+                "INSERT INTO effect_dedup VALUES (?,?,?,?,?,?)",
+                [effect_hash, instance_id, symbol, "flatten", payload_json, int(time.time() * 1000)],
+            )
+            return True
+
+    def unflattened_cross_open(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """The single open cross for a symbol that still has quantity, or None.
+
+        Each flatten base_qty is the quantity closed on both legs. The residual
+        is the open quantity minus the sum of those closes. A flatten that
+        covers the open quantity removes it. One leg is never stored alone.
+        """
+        with self._lock:
+            opens = self._conn.execute(
+                """SELECT effect_hash, instance_id, payload_json, created_at
+                   FROM effect_dedup WHERE symbol=? AND action='open' ORDER BY created_at ASC""",
+                [symbol],
+            ).fetchall()
+            flats = self._conn.execute(
+                "SELECT payload_json FROM effect_dedup WHERE symbol=? AND action='flatten'",
+                [symbol],
+            ).fetchall()
+        closed_by_open: Dict[str, Decimal] = {}
+        for (payload_json,) in flats:
+            payload = _decode_effect_payload(payload_json)
+            opened = payload.get("opens_effect_hash")
+            if not isinstance(opened, str) or not opened:
+                raise RuntimeError(f"flatten effect for {symbol} does not name its open; entry refused")
+            closed_by_open[opened] = closed_by_open.get(opened, Decimal("0")) + _effect_base_qty(payload)
+        live = []
+        for effect_hash, instance_id, payload_json, created_at in opens:
+            payload = _decode_effect_payload(payload_json)
+            original = _effect_base_qty(payload)
+            closed = closed_by_open.get(effect_hash, Decimal("0"))
+            if closed < 0 or closed > original:
+                raise RuntimeError(f"flatten quantity exceeds open quantity for {symbol}; entry refused")
+            if closed == original:
+                continue
+            remaining = original - closed
+            if remaining <= 0:
+                raise RuntimeError(f"flatten residual for {symbol} is not positive; entry refused")
+            live.append(
+                {
+                    "effect_hash": effect_hash,
+                    "instance_id": instance_id,
+                    "payload": payload,
+                    "created_at": int(created_at or 0),
+                    "remaining_base_qty": format(remaining, "f"),
+                }
+            )
+        if len(live) > 1:
+            raise RuntimeError(f"multiple unflattened paper crosses for {symbol}; entry refused")
+        if not live:
+            return None
+        return live[0]
+
     # ------------------------------------------------------------------ summary
     def summary(self) -> Dict[str, Any]:
         with self._lock:
@@ -840,10 +1041,17 @@ class DataLake:
             "totalTrades": n_trades,
             "totalInstances": n_instances,
             "symbols": [
-                {"symbol": r[0], "intervalMin": int(r[1]), "rows": int(r[2]), "start_time": r[3], "end_time": r[4]} for r in candle_rows
+                {
+                    "symbol": r[0],
+                    "intervalMin": int(r[1]),
+                    "rows": int(r[2]),
+                    "start_time": _iso_ts(r[3]),
+                    "end_time": _iso_ts(r[4]),
+                }
+                for r in candle_rows
             ],
-            "oldestTimestamp": min((r[3] for r in candle_rows), default=None),
-            "newestTimestamp": max((r[4] for r in candle_rows), default=None),
+            "oldestTimestamp": _iso_ts(min((r[3] for r in candle_rows), default=None)),
+            "newestTimestamp": _iso_ts(max((r[4] for r in candle_rows), default=None)),
             "status": "healthy",
         }
 

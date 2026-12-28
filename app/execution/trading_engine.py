@@ -1,3 +1,4 @@
+# TradingEngine._lock (RLock) is held across instance start, resume, and loop start.
 """
 Live trading engine — the real loop.
 
@@ -42,7 +43,9 @@ from app.execution.order_ticket import (
 from app.kraken.spot_client import KrakenError, KrakenSpotClient
 from app.logbus import LogBus
 from app.storage.lake import DataLake
+from app.execution.cross_book_paper import flatten_cross_book, start_cross_book_paper, tick_cross_book
 from app.strategies.base import Strategy
+from app.strategies.cross_book_kraken_spot_pro_paper import STRATEGY_NAME, CrossBookStateError
 from app.strategies.registry import get_strategy
 
 logger = logging.getLogger("app.execution.engine")
@@ -52,6 +55,13 @@ MARKET_TYPES = {"SPOT", "PERP"}
 
 class InstanceRuntime:
     def __init__(self, spec: Dict[str, Any]):
+        # market_type is not its own column. The existing PERP/SPOT flag lives on
+        # the instance spec; params_json is the store the strategy API already writes.
+        if spec.get("market_type") not in MARKET_TYPES:
+            raw_params = spec.get("params") or {}
+            mt = str(raw_params.get("market_type") or raw_params.get("marketType") or "").upper()
+            if mt in MARKET_TYPES:
+                spec["market_type"] = mt
         self.spec = spec  # full instance row from the lake
         program = None
         raw_program = spec.get("program_json") or spec.get("program")
@@ -100,8 +110,11 @@ class TradingEngine:
         self.m8 = M8StateEngine(redis_client=None)
         self.pair_specs = KrakenPairSpecs(self.spot)
         self.instances: Dict[str, InstanceRuntime] = {}
+        # RLock: routes and these methods nest, and no holder awaits while it is held.
         self._lock = threading.RLock()
         self._ws_service = None  # injected by the app if available
+        self._futures = None
+        self._cross_book_contract_sizes: Dict[str, Any] = {}
 
     # ------------------------------------------------------------- ws inject
     def set_ws_service(self, service) -> None:
@@ -172,11 +185,68 @@ class TradingEngine:
         initial_balance: Optional[float] = None,
         program: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        # Compiled twins carry a program and are not a registry class.
+        strategy = None if program or strategy_type == "COMPILED_TWIN" else get_strategy(strategy_type)
+        if strategy is not None and getattr(strategy, "paper_only", False):
+            if strategy.name != STRATEGY_NAME or not getattr(strategy, "book_worker", False):
+                raise CrossBookStateError("paper-only strategy is not the cross-book paper worker")
+            return start_cross_book_paper(
+                self,
+                name=name,
+                symbol=symbol,
+                interval_min=interval_min,
+                params=params,
+                mode=mode,
+                genome_source=genome_source,
+                initial_balance=initial_balance,
+            )
         mode = mode or self.settings.execution_mode
         if mode not in ("paper", "live"):
             mode = "paper"
         if mode == "live" and not (self.settings.spot.configured or self.settings.futures.configured):
             raise KrakenError("live mode requires Kraken credentials")
+        with self._lock:
+            return self._start_instance_locked(
+                strategy_type, name, symbol, interval_min, params, mode, genome_source, initial_balance, program,
+            )
+
+    def _start_instance_locked(
+        self,
+        strategy_type: str,
+        name: str,
+        symbol: str,
+        interval_min: int,
+        params: Dict[str, Any],
+        mode: str,
+        genome_source: str,
+        initial_balance: Optional[float],
+        program: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        return self._commit_new_instance(
+            strategy_type=strategy_type,
+            name=name,
+            symbol=symbol,
+            interval_min=interval_min,
+            params=params,
+            mode=mode,
+            genome_source=genome_source,
+            initial_balance=initial_balance,
+            program=program,
+        )
+
+    def _commit_new_instance(
+        self,
+        strategy_type: str,
+        name: str,
+        symbol: str,
+        interval_min: int,
+        params: Dict[str, Any],
+        mode: str,
+        genome_source: str = "",
+        initial_balance: Optional[float] = None,
+        program: Optional[Dict[str, Any]] = None,
+        description: str = "",
+    ) -> Dict[str, Any]:
         inst_id = f"{strategy_type[:4].upper()}-{symbol.replace('/', '')}-{int(time.time() * 1000) % 10**10}".lower()
         row = {
             "id": inst_id,
@@ -190,6 +260,7 @@ class TradingEngine:
             "created_at": int(time.time() * 1000),
             "initial_balance": initial_balance or self.settings.base_budget_usd,
             "genome_source": genome_source,
+            "description": description,
         }
         if program:
             # the compiled rule program runs this instance instead of a registry class
@@ -197,7 +268,7 @@ class TradingEngine:
             row["program"] = program
         self.lake.upsert_instance(row)
         self.lake.upsert_state(inst_id, "ACTIVE", row["initial_balance"], row["initial_balance"], 0, 1.0)
-        rt = self._restore_instance(row)
+        self._restore_instance(row)
         self.bus.emit("info", "TradingEngine", f"instance started: {name} ({strategy_type} on {symbol}, {mode})", inst_id)
         return row
 
@@ -214,6 +285,10 @@ class TradingEngine:
         return self.lake.get_instance(instance_id)
 
     def toggle_instance(self, instance_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return self._toggle_instance_locked(instance_id)
+
+    def _toggle_instance_locked(self, instance_id: str) -> Optional[Dict[str, Any]]:
         row = self.lake.get_instance(instance_id)
         if not row:
             return None
@@ -240,6 +315,10 @@ class TradingEngine:
 
     def resume_instance(self, instance_id: str) -> Optional[Dict[str, Any]]:
         """Idempotent resume: starting an already-active instance is a no-op."""
+        with self._lock:
+            return self._resume_instance_locked(instance_id)
+
+    def _resume_instance_locked(self, instance_id: str) -> Optional[Dict[str, Any]]:
         row = self.lake.get_instance(instance_id)
         if not row:
             return None
@@ -290,12 +369,13 @@ class TradingEngine:
         return {"ok": True, "stoppedInstances": stopped, "liveErrors": live_errors}
 
     def _start_loop(self, rt: InstanceRuntime) -> None:
-        if rt.loop_started:
-            return
-        rt.loop_started = True
-        rt._stop.clear()
-        rt._thread = threading.Thread(target=self._loop, args=(rt,), name=f"inst-{rt.spec['id']}", daemon=True)
-        rt._thread.start()
+        with self._lock:
+            if rt.loop_started:
+                return
+            rt.loop_started = True
+            rt._stop.clear()
+            rt._thread = threading.Thread(target=self._loop, args=(rt,), name=f"inst-{rt.spec['id']}", daemon=True)
+            rt._thread.start()
 
     def _stop_loop(self, rt: InstanceRuntime) -> None:
         rt._stop.set()
@@ -357,16 +437,34 @@ class TradingEngine:
         return []
 
     def _mark(self, rt: InstanceRuntime, candles: List[Dict[str, Any]]) -> Optional[float]:
-        # live WS mark first
-        if self._ws_service:
-            m = self._ws_service.get_mark_price(rt.spec["symbol"])
-            if m:
-                return m
-        if candles:
-            return candles[-1]["close"]
-        return None
+        """Price the fill and the stop/target are judged against.
+
+        Live mode keeps the websocket tick, then the last bar. Paper mode uses
+        that tick only while the bar the strategy just scored is still the
+        current interval. Stop and take-profit are computed from that bar's
+        close; filling a historical or fixture bar at today's tick puts the
+        target on the wrong side of the entry.
+        """
+        ws_mark = self._ws_service.get_mark_price(rt.spec["symbol"]) if self._ws_service else None
+        close = float(candles[-1]["close"]) if candles else None
+        if rt.spec.get("mode") == "live":
+            return ws_mark or close
+        if close is None:
+            return ws_mark
+        if not ws_mark:
+            return close
+        interval_s = max(60, int(rt.spec.get("interval_min") or 1) * 60)
+        bar_time = int(candles[-1].get("time") or 0)
+        # bar open-time is current if now is within this interval or the one
+        # that just closed (the last printed bar, before the next one exists)
+        if bar_time > 0 and (time.time() - bar_time) <= 2 * interval_s:
+            return ws_mark
+        return close
 
     def _tick(self, rt: InstanceRuntime) -> None:
+        if getattr(rt.strategy, "book_worker", False):
+            tick_cross_book(self, rt)
+            return
         spec = rt.spec
         candles = self._candles(rt)
         if len(candles) < max(60, rt.strategy.min_bars):
@@ -378,7 +476,6 @@ class TradingEngine:
             self._emit_blocked(rt, f"waiting for data ({len(candles)} bars, needs {max(60, rt.strategy.min_bars)})")
             return
         rt.waiting = False
-        rt._blocked_reason = None
 
         mark = self._mark(rt, candles)
         if not mark:
@@ -412,6 +509,12 @@ class TradingEngine:
             elif abs(target) >= 0.05 and (target > 0) != is_long:
                 self._close_position(rt, "SIGNAL_REVERSAL", force=True)
                 self._open_position(rt, target, decision, mark, candles)
+
+        # A fill, or a bar with nothing to enter, ends the idle state so the
+        # next distinct rejection is announced again. A repeated rejection
+        # leaves _blocked_reason set and _emit_blocked stays quiet.
+        if rt.position is not None or abs(target) < 0.05:
+            rt._blocked_reason = None
 
     def _emit_blocked(self, rt: InstanceRuntime, reason: str) -> None:
         """Say why a worker is idle — once per distinct reason, not every tick."""
@@ -482,11 +585,14 @@ class TradingEngine:
             risk_fraction_per_trade=abs(target),
         )
         if not sizing.is_safe:
-            rt.last_error = f"sizing rejected: {sizing.rejection_reason}"
-            self.bus.emit("warn", "LeverageEngine", f"{iid}: {sizing.rejection_reason}", iid)
+            reason = sizing.rejection_reason or "sizing rejected"
+            rt.last_error = f"sizing rejected: {reason}"
+            self.bus.emit("warn", "LeverageEngine", f"{iid}: {reason}", iid)
+            self._emit_blocked(rt, f"signal rejected ({reason})")
             return
         if sizing.quantity_contracts <= 0:
             rt.last_error = "sizing produced zero quantity"
+            self._emit_blocked(rt, "signal rejected (sizing produced zero quantity)")
             return
 
         slip = 2.0 / 10_000.0
@@ -612,6 +718,9 @@ class TradingEngine:
     def _close_position(self, rt: InstanceRuntime, reason: str, force: bool = False, mark: Optional[float] = None) -> None:
         pos = rt.position
         if not pos:
+            return
+        if pos.get("kind") == "cross_book":
+            flatten_cross_book(self, rt, reason)
             return
         iid = rt.spec["id"]
         exit_mark = mark or rt.last_mark or pos["entry_mark"]
@@ -855,6 +964,7 @@ class TradingEngine:
                     "symbol": r.spec["symbol"],
                     "interval_min": r.spec["interval_min"],
                     "mode": r.spec["mode"],
+                    "market_type": r.spec.get("market_type") or "SPOT",
                     "status": r.spec["status"],
                     "params": r.params,
                     "m8_state": r.state.status,
@@ -882,7 +992,9 @@ class TradingEngine:
             realized = sum(float(t.get("net_pnl") or 0.0) for t in trades)
             funding = sum(float(t.get("funding_usd") or 0.0) for t in trades)
             unrealized = 0.0
-            if rt.position and rt.last_mark:
+            if rt.position and rt.position.get("kind") == "cross_book":
+                unrealized = 0.0
+            elif rt.position and rt.last_mark:
                 d = 1 if rt.position["side"] == "long" else -1
                 unrealized = (rt.last_mark - rt.position["entry_price"]) * rt.position["amount"] * d
             investment = float(rt.spec.get("initial_balance") or rt.state.base_budget_usd or 0.0)
@@ -893,6 +1005,12 @@ class TradingEngine:
             apr = (roi * (365.0 * 86400.0 / elapsed)) if elapsed > 60 else 0.0
             params = rt.params or {}
             status = "active" if (rt.spec.get("status") == "active" and not rt.waiting) else "paused"
+            if rt.position and rt.position.get("kind") == "cross_book":
+                direction = "CROSS"
+            elif rt.position:
+                direction = rt.position["side"].upper()
+            else:
+                direction = "FLAT"
             out.append({
                 "id": iid,
                 "name": rt.spec["name"],
@@ -900,8 +1018,9 @@ class TradingEngine:
                 "pair": rt.spec["symbol"],
                 "exchange": "Kraken (paper)" if rt.spec["mode"] == "paper" else "Kraken (live)",
                 "mode": rt.spec["mode"],
+                "marketType": rt.spec.get("market_type") or "SPOT",
                 "status": status,
-                "direction": (rt.position["side"].upper() if rt.position else "FLAT"),
+                "direction": direction,
                 "leverage": float(params.get("leverage") or 1.0),
                 "unrealizedPnL": {
                     "value": round(unrealized, 2),

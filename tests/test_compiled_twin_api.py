@@ -204,3 +204,21 @@ def test_compiled_runtime_survives_a_restart(api):
     restored = InstanceRuntime(row)  # what _restore_instance does on boot
     assert isinstance(restored.strategy, CompiledTwin)
     assert restored.strategy.program["rules"]["exit_long"]["text"]
+
+
+def test_paused_compiled_twin_can_switch_execution_mode(api):
+    client, state = api
+    _create(client)
+    _seed_candles(state.lake)
+    instance_id = client.post(
+        "/api/agents/compiled-twin/deploy", json={"pair": "BTC/USD", "interval": 60}
+    ).json()["instance"]["id"]
+
+    paused = client.post(f"/api/strategies/{instance_id}/restore")
+    assert paused.status_code == 200, paused.text
+    assert state.lake.get_instance(instance_id)["status"] == "paused"
+
+    switched = client.put(f"/api/strategies/{instance_id}", json={"executionMode": "live"})
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["executionMode"] == "live"
+    assert state.lake.get_instance(instance_id)["mode"] == "live"

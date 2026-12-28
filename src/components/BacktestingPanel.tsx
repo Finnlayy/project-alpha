@@ -1,3 +1,4 @@
+// Applying strategy parameters surfaces the HTTP status and error text when the save fails.
 import React, { useState, useEffect } from 'react';
 import { 
   TradingStrategy, 
@@ -185,7 +186,9 @@ export const BacktestingPanel: React.FC<BacktestingPanelProps> = ({
       setTimeout(() => setAppliedParamsNotification(null), 4000);
       setTimeout(() => setIsParamsApplied(false), 3000);
     } catch (err) {
-      console.error("Failed to apply AI parameters:", err);
+      const message = err instanceof Error ? err.message : String(err);
+      setAppliedParamsNotification(message);
+      setTimeout(() => setAppliedParamsNotification(null), 6000);
     } finally {
       setIsApplyingParams(false);
     }
@@ -461,8 +464,17 @@ export const BacktestingPanel: React.FC<BacktestingPanelProps> = ({
 
       {/* Notification Toast for AI applied params */}
       {appliedParamsNotification && (
-        <div className="p-3 bg-emerald-950/80 border border-emerald-800 text-emerald-300 rounded-lg text-xs font-mono flex items-center space-x-2 animate-fadeIn">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+        <div
+          role="status"
+          className={`p-3 rounded-lg text-xs font-mono flex items-center space-x-2 animate-fadeIn ${
+            appliedParamsNotification.startsWith("HTTP ")
+              ? "bg-rose-950/80 border border-rose-800 text-rose-200"
+              : "bg-emerald-950/80 border border-emerald-800 text-emerald-300"
+          }`}
+        >
+          {appliedParamsNotification.startsWith("HTTP ")
+            ? <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0" />
+            : <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
           <span>{appliedParamsNotification}</span>
         </div>
       )}

@@ -139,6 +139,9 @@ def load_settings() -> Settings:
     settings.initial_paper_balance_usd = _env_float("ALPHA_PAPER_BALANCE", settings.initial_paper_balance_usd)
     settings.fee_rate = _env_float("ALPHA_FEE_RATE", settings.fee_rate)
     settings.base_budget_usd = _env_float("ALPHA_BASE_BUDGET", settings.base_budget_usd)
+    spot_rest = _env("KRAKEN_SPOT_REST_URL", "").strip()
+    if spot_rest:
+        settings.spot_rest = spot_rest
     settings.telegram_token = _env("TELEGRAM_BOT_TOKEN")
     settings.telegram_chat_id = _env("TELEGRAM_CHAT_ID")
     return settings
