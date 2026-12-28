@@ -17,9 +17,9 @@ feedback" are empty strings; "confidence before" and "confidence after"
 are null. A failed append leaves the paper fill in place. A missing,
 empty, or unreadable file does not stop the tick. The last line is read
 at the start of a tick and is not used to place an order, change a gap
-check, or apply a strategy update. An open, a tick, a refused flatten, a
-duplicate effect that did not newly commit, and stop_instance do not
-append a line.
+check, or apply a strategy update. An open, a tick that does not commit a
+flatten, a refused flatten, a duplicate effect that did not newly commit,
+and stop_instance do not append a line.
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from app.api.routes import strategies_create, strategies_update
+from app.api.routes import strategies_create, strategies_delete, strategies_update
 from app.config import Settings
 import app.execution.cross_book_paper as cross_book_paper
 from app.execution.cross_book_paper import flatten_cross_book, tick_cross_book
@@ -655,6 +655,10 @@ def test_thinner_tops_paper_close_the_lesser_quantity_on_both_legs(engine_env):
     assert payloads[0]["futures_exit_side"] == "buy"
     assert Decimal(payloads[0]["base_qty"]) <= Decimal("2") * Decimal("0.5")
     rt.position = None
+    # Restore must see the residual. Entry books keep the gap above the hurdle
+    # so this tick does not flatten the restored quantity.
+    books.spot = _spot_book("99", "2", "100", "2")
+    books.futures = _futures_book("100.40", "2", "100.80", "2")
     tick_cross_book(engine, rt)
     assert rt.position is not None
     assert rt.position["effect_hash"] == opened
@@ -886,7 +890,7 @@ def test_empty_or_unreadable_learning_file_does_not_stop_the_tick(engine_env, mo
     tick_cross_book(engine, rt)
     assert blocked["n"] >= 1
     assert rt.position is not None
-    assert rt.last_error is None
+    assert rt.last_error == "flatten refused; open gap still exceeds 0.0031; neither leg closed"
 
 
 def test_learning_line_is_read_and_not_applied(engine_env):
@@ -973,3 +977,61 @@ def test_failed_learning_append_leaves_the_committed_fill(engine_env, monkeypatc
     assert Decimal(str(trades[0]["amount"])) == Decimal("2")
     assert blocker.is_file()
     assert not (blocker / "paper_learning.jsonl").exists()
+
+
+def test_tick_flattens_an_open_cross_when_the_gap_converges(engine_env):
+    engine, lake, books = engine_env
+    calls = _order_guard(engine, books)
+    row, rt = _open_cross(engine, books, "2")
+    _exit_books(books, "2", "2", futures_bid="100.31")
+    tick_cross_book(engine, rt)
+    assert calls["n"] == 0
+    assert rt.position is None
+    assert rt.last_error is None
+    trades = lake.trades_for(instance_id=row["id"])
+    assert len(trades) == 1
+    assert trades[0]["exit_reason"] == "GAP_COLLAPSED"
+    assert lake.unflattened_cross_open("BTC/USD") is None
+    assert _learning_rows() == [_expected_learning_line()]
+
+
+def test_tick_keeps_an_open_cross_while_the_gap_stays_above_the_hurdle(engine_env):
+    engine, lake, books = engine_env
+    row, rt = _open_cross(engine, books, "2")
+    _exit_books(books, "2", "2", futures_bid="100.32")
+    tick_cross_book(engine, rt)
+    assert rt.position is not None
+    assert rt.position["base_qty"] == Decimal("2")
+    assert lake.trades_for(instance_id=row["id"]) == []
+    assert rt.last_error == "flatten refused; open gap still exceeds 0.0031; neither leg closed"
+    assert _learning_rows() == []
+
+
+def test_delete_refuses_while_a_residual_cross_stays_open(engine_env):
+    engine, lake, books = engine_env
+    row, _rt = _open_cross(engine, books, "2")
+
+    class Request:
+        def __init__(self):
+            self.app = SimpleNamespace(
+                state=SimpleNamespace(
+                    alpha=SimpleNamespace(engine=engine, settings=engine.settings, lake=engine.lake)
+                )
+            )
+
+    with pytest.raises(HTTPException) as refused:
+        strategies_delete(Request(), row["id"])
+    assert refused.value.status_code == 409
+    assert lake.get_instance(row["id"]) is not None
+    held = lake.unflattened_cross_open("BTC/USD")
+    assert held is not None
+    assert held["instance_id"] == row["id"]
+    again = engine.start_instance(STRATEGY_NAME, "btc-again", "BTC/USD", 1, {}, "paper")
+    assert again["id"] == row["id"]
+
+    _exit_books(books, "2", "2", futures_bid="100.00")
+    deleted = strategies_delete(Request(), row["id"])
+    assert deleted["deleted"] is True
+    assert lake.get_instance(row["id"]) is None
+    assert lake.unflattened_cross_open("BTC/USD") is None
+    assert engine.instances.get(row["id"]) is None

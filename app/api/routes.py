@@ -31,7 +31,11 @@ from app.quant.regime import classify_regime
 from app.quant.sentiment import sentiment_from_market_data
 from app.agents.rules import validate_program
 from app.data.routing import KRAKEN_INTERVALS
-from app.strategies.cross_book_kraken_spot_pro_paper import CrossBookStateError, LiveCreateRefused
+from app.strategies.cross_book_kraken_spot_pro_paper import (
+    STRATEGY_NAME,
+    CrossBookStateError,
+    LiveCreateRefused,
+)
 from app.strategies.registry import REGISTRY, describe_strategy_code, get_strategy
 
 router = APIRouter()
@@ -1771,8 +1775,12 @@ async def strategies_update(request: Request, sid: str):
         if requested_mode is not None and requested_mode != fresh.get("mode"):
             # Queue switch only while the worker is NOT running (mode is load-bearing
             # for sizing/fees/live routing — hot-switching would corrupt PnL).
-            if requested_mode == "live" and getattr(get_strategy(fresh["strategy_type"]), "paper_only", False):
-                raise HTTPException(status_code=422, detail="CROSS_BOOK_KRAKEN_SPOT_PRO_PAPER refuses live create")
+            # Compiled twins persist a program and are absent from REGISTRY.
+            # A registry lookup of COMPILED_TWIN raises KeyError and turns the
+            # queue switch into HTTP 500.
+            if requested_mode == "live" and not fresh.get("program") and fresh.get("strategy_type") in REGISTRY:
+                if getattr(get_strategy(fresh["strategy_type"]), "paper_only", False):
+                    raise HTTPException(status_code=422, detail="CROSS_BOOK_KRAKEN_SPOT_PRO_PAPER refuses live create")
             if fresh.get("status") == "active":
                 raise HTTPException(status_code=409, detail="stop the instance before switching execution queues (paper<->live)")
             changes["mode"] = requested_mode
@@ -1823,6 +1831,17 @@ def strategies_delete(request: Request, sid: str):
     """
     app = _app(request)
     app.engine.stop_instance(sid, "DELETED")
+    stored = app.lake.get_instance(sid)
+    # Stop may refuse or only partially close. Purging the owner would leave
+    # the residual open with no instance, and the next create for that symbol
+    # refuses to start.
+    if stored and stored.get("strategy_type") == STRATEGY_NAME:
+        open_effect = app.lake.unflattened_cross_open(stored["symbol"])
+        if open_effect is not None and open_effect.get("instance_id") == sid:
+            raise HTTPException(
+                status_code=409,
+                detail="unflattened paper cross still belongs to this instance; deletion refused",
+            )
     purged = app.lake.delete_instance(sid)
     app.engine.instances.pop(sid, None)
     return {"success": True, "deleted": purged, "id": sid}

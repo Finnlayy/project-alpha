@@ -30,9 +30,9 @@ place and leaves the flatten result unchanged. data/memory is created on
 the first append. At the start of a tick, a non-empty ledger is read for
 its last line. That line is not used to place an order, to change a gap
 check, or to apply a strategy update. A missing, empty, or unreadable
-ledger does not stop the tick. An open, a tick, a refused flatten, a
-duplicate effect that did not newly commit, and stop_instance do not
-append a line.
+ledger does not stop the tick. An open, a tick that does not commit a
+flatten, a refused flatten, a duplicate effect that did not newly commit,
+and stop_instance do not append a line.
 """
 from __future__ import annotations
 
@@ -285,7 +285,7 @@ def tick_cross_book(engine: Any, rt: Any) -> None:
     if rt.position is not None:
         rt.waiting = False
         rt.last_tick = time.time()
-        rt.last_error = None
+        flatten_cross_book(engine, rt, "GAP_COLLAPSED")
         return
 
     try:
