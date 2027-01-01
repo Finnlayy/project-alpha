@@ -115,6 +115,36 @@ def test_short_history_blocks_and_does_not_change_champion(api):
     assert stored[0]["validationStatus"] == "blocked"
 
 
+def test_starved_optimizer_is_recorded_as_gate_rejection(api):
+    client, alpha = api
+    started = alpha.engine.start_instance(
+        "EMA_TREND_RSI", "champ", "BTC/USD", 5,
+        {"ema_fast": 12, "ema_slow": 72, "rsi_period": 14, "rsi_entry_max": 66, "rsi_exit": 35, "atr_period": 18, "atr_stop_mult": 3.5, "atr_tp_mult": 6.75, "risk_fraction": 0.6},
+        mode="paper", initial_balance=100.0,
+    )
+
+    class _Starved:
+        def run(self, *args, **kwargs):
+            return {
+                "ok": True,
+                "bestIndividual": None,
+                "populationNote": "Every genome scored fitness 0 because each in-sample backtest had fewer than 30 trades.",
+                "population": [{
+                    "genes": {"ema_fast": 10, "ema_slow": 69, "rsi_period": 15, "rsi_entry_max": 69, "rsi_exit": 35, "atr_period": 21, "atr_stop_mult": 4.8, "atr_tp_mult": 5.2, "risk_fraction": 0.4},
+                    "inSampleSummary": {"totalTrades": 11, "deflatedSharpeRatio": 0.0, "totalReturnPercent": -1.3},
+                    "outOfSampleSummary": {"totalTrades": 0, "deflatedSharpeRatio": 0.0, "totalReturnPercent": 0.0, "sharpeRatio": 0.0},
+                    "wfoGate": {"passed": False, "reasons": ["in-sample trades 11 < 30"]},
+                }],
+            }
+
+    learner = AcademyLearner(alpha, optimizer_factory=lambda strategy, seed=42: _Starved())
+    finding = learner.run_pass(started["id"], candles=_candles(800))["findings"][0]
+    assert finding["validationStatus"] == "gate_rejected"
+    assert finding["proposedParams"]["ema_fast"] == 10
+    assert finding["challengerId"] is None
+    assert alpha.lake.get_instance(started["id"])["params"]["ema_fast"] == 12
+
+
 def test_failed_gate_keeps_champion_and_starts_no_challenger(api, monkeypatch):
     client, alpha = api
     started = alpha.engine.start_instance(

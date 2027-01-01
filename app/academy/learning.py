@@ -22,7 +22,7 @@ from app.strategies.registry import REGISTRY, get_strategy
 MIN_CANDLES = 600
 HOLDOUT_FRACTION = 0.20
 MIN_HOLDOUT_TRADES = 5
-SEARCH_CANDLES = 1200
+SEARCH_CANDLES = 2400
 POPULATION = 8
 GENERATIONS = 3
 CHALLENGER_PREFIX = "academy-challenger:"
@@ -173,6 +173,13 @@ class AcademyLearner:
             with self._lock:
                 self.running = False
 
+    def _load_candles(self, symbol: str, interval_min: int) -> tuple[List[Dict[str, Any]], str]:
+        live, source = self.state.candle_cache(symbol, interval_min, limit=SEARCH_CANDLES)
+        cached = self.state.lake.fetch_candles(symbol, interval_min, limit=SEARCH_CANDLES)
+        if len(cached) > len(live):
+            return cached, f"lake history ({len(cached)} bars) after live refresh from {source}"
+        return live, source
+
     def _learn_one(self, row: Dict[str, Any], candles: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         instance_id = row["id"]
         params = dict(row.get("params") or {})
@@ -224,7 +231,7 @@ class AcademyLearner:
             return self._store(base)
 
         if candles is None:
-            loaded, source = self.state.candle_cache(row["symbol"], int(row["interval_min"]), limit=SEARCH_CANDLES)
+            loaded, source = self._load_candles(row["symbol"], int(row["interval_min"]))
         else:
             loaded, source = list(candles), "injected test candles"
         base["data_source"] = source
@@ -272,9 +279,14 @@ class AcademyLearner:
             return self._store(base)
 
         best = result.get("bestIndividual") or {}
+        if not best:
+            population = result.get("population") or []
+            best = population[0] if population else {}
         proposed = dict(best.get("genes") or {})
         base["proposed_params"] = proposed
         gate = best.get("wfoGate") or evaluate_wfo_dsr_gate(best.get("inSampleSummary"), best.get("outOfSampleSummary"))
+        if result.get("populationNote"):
+            base["evidence"]["populationNote"] = result.get("populationNote")
         base["evidence"]["wfoGate"] = gate
         base["evidence"]["searchCandles"] = len(search)
         base["evidence"]["holdoutCandles"] = len(holdout)
@@ -288,9 +300,20 @@ class AcademyLearner:
         proposed = strategy.clamp_genes(proposed) if proposed else {}
         gene_keys = tuple(strategy.param_space)
         same_genes = bool(proposed) and all(proposed.get(k) == champion_params.get(k) for k in gene_keys)
-        if not proposed or same_genes:
-            base["validation_status"] = "no_change"
+        if not proposed:
+            base["validation_status"] = "gate_rejected"
             base["confidence"] = "low"
+            base["limitations"] = result.get("populationNote") or "optimizer returned no challenger genome"
+            base["evidence"]["finding"] = "no actionable finding"
+            return self._store(base)
+        if same_genes:
+            base["validation_status"] = "no_change" if gate.get("passed") else "gate_rejected"
+            base["confidence"] = "low"
+            base["limitations"] = (
+                "best genome matches the champion"
+                if gate.get("passed")
+                else "; ".join(gate.get("reasons") or ["champion genome failed the WFO/DSR gate"])
+            )
             base["evidence"]["finding"] = "no actionable finding"
             return self._store(base)
         if not gate.get("passed"):
