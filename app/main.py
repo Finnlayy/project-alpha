@@ -40,6 +40,7 @@ async def lifespan(app: FastAPI):
         stop.set()
         await asyncio.gather(*tasks, return_exceptions=True)
         state.propfirm_watchdog.stop()
+        state.academy_learner.stop()
         state.ws.stop()
         state.lake.close()
 
