@@ -75,7 +75,8 @@ CREATE TABLE IF NOT EXISTS trades (
     entry_price DOUBLE, exit_price DOUBLE, amount DOUBLE, notional_usd DOUBLE,
     fee_usd DOUBLE, funding_usd DOUBLE,
     gross_pnl DOUBLE, net_pnl DOUBLE, mfe_pct DOUBLE, mae_pct DOUBLE,
-    exit_reason VARCHAR, r_multiple DOUBLE, zone VARCHAR
+    exit_reason VARCHAR, r_multiple DOUBLE, zone VARCHAR,
+    strategy_version VARCHAR
 );
 CREATE TABLE IF NOT EXISTS vault_ledger (
     entry_id VARCHAR PRIMARY KEY,
@@ -169,6 +170,37 @@ CREATE TABLE IF NOT EXISTS effect_dedup (
     payload_json VARCHAR,
     created_at BIGINT
 );
+CREATE TABLE IF NOT EXISTS academy_findings (
+    id VARCHAR PRIMARY KEY,
+    instance_id VARCHAR,
+    strategy_version VARCHAR,
+    strategy_type VARCHAR,
+    params_json VARCHAR,
+    trade_ids_json VARCHAR,
+    drill_ids_json VARCHAR,
+    created_at BIGINT,
+    data_source VARCHAR,
+    candle_from BIGINT,
+    candle_to BIGINT,
+    candle_count INTEGER,
+    evidence_json VARCHAR,
+    proposed_params_json VARCHAR,
+    confidence VARCHAR,
+    limitations VARCHAR,
+    validation_status VARCHAR,
+    challenger_id VARCHAR,
+    comparison_json VARCHAR
+);
+CREATE TABLE IF NOT EXISTS academy_drill_runs (
+    id VARCHAR PRIMARY KEY,
+    drill_id VARCHAR,
+    instance_id VARCHAR,
+    created_at BIGINT,
+    status VARCHAR,
+    score INTEGER,
+    detail VARCHAR,
+    data_source VARCHAR
+);
 """
 
 
@@ -229,6 +261,8 @@ class DataLake:
         ):
             if col not in sm_cols:
                 self._conn.execute(f"ALTER TABLE state_machine ADD COLUMN {col} {ddl}")
+        if "strategy_version" not in columns("trades"):
+            self._conn.execute("ALTER TABLE trades ADD COLUMN strategy_version VARCHAR")
 
     def __init__(self, path: str):
         self.path = path
@@ -557,7 +591,7 @@ class DataLake:
     def add_trade(self, t: Dict[str, Any]) -> None:
         with self._lock:
             self._conn.execute(
-                """INSERT OR REPLACE INTO trades VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT OR REPLACE INTO trades VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 [
                     t["id"], t.get("instance_id"), t.get("strategy_id"), t.get("mode"), t.get("pair"),
                     t.get("side"), t.get("entry_time"), t.get("exit_time"),
@@ -566,11 +600,12 @@ class DataLake:
                     float(t.get("notional_usd", 0)), float(t.get("fee_usd", 0)), float(t.get("funding_usd", 0)),
                     float(t.get("gross_pnl", 0)), float(t.get("net_pnl", 0)), float(t.get("mfe_pct", 0)),
                     float(t.get("mae_pct", 0)), t.get("exit_reason"), t.get("r_multiple"), t.get("zone"),
+                    t.get("strategy_version"),
                 ],
             )
 
     def trades_for(self, instance_id: Optional[str] = None, mode: Optional[str] = None, limit: int = 1000) -> List[Dict[str, Any]]:
-        q = "SELECT id, instance_id, strategy_id, mode, pair, side, entry_time, exit_time, entry_price, exit_price, amount, notional_usd, fee_usd, funding_usd, gross_pnl, net_pnl, mfe_pct, mae_pct, exit_reason, r_multiple, zone, ts_open, ts_close FROM trades"
+        q = "SELECT id, instance_id, strategy_id, mode, pair, side, entry_time, exit_time, entry_price, exit_price, amount, notional_usd, fee_usd, funding_usd, gross_pnl, net_pnl, mfe_pct, mae_pct, exit_reason, r_multiple, zone, ts_open, ts_close, strategy_version FROM trades"
         where, args = [], []
         if instance_id:
             where.append("instance_id=?")
@@ -583,7 +618,7 @@ class DataLake:
         q += " ORDER BY ts_close ASC"
         with self._lock:
             rows = self._conn.execute(q + f" LIMIT {int(limit)}", args).fetchall()
-        cols = ("id", "instance_id", "strategy_id", "mode", "pair", "side", "entry_time", "exit_time", "entry_price", "exit_price", "amount", "notional_usd", "fee_usd", "funding_usd", "gross_pnl", "net_pnl", "mfe_pct", "mae_pct", "exit_reason", "r_multiple", "zone", "ts_open", "ts_close")
+        cols = ("id", "instance_id", "strategy_id", "mode", "pair", "side", "entry_time", "exit_time", "entry_price", "exit_price", "amount", "notional_usd", "fee_usd", "funding_usd", "gross_pnl", "net_pnl", "mfe_pct", "mae_pct", "exit_reason", "r_multiple", "zone", "ts_open", "ts_close", "strategy_version")
         return [dict(zip(cols, r)) for r in rows]
 
     def show_candles(self, symbol: str, interval_min: int) -> list[dict]:
@@ -1067,6 +1102,99 @@ class DataLake:
         )
         write_parquet_atomically(out_path, table)
         return len(rows)
+
+    def save_academy_finding(self, record: Dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT OR REPLACE INTO academy_findings VALUES
+                (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    record["id"], record.get("instance_id"), record.get("strategy_version"),
+                    record.get("strategy_type"), json.dumps(record.get("params") or {}, separators=(",", ":")),
+                    json.dumps(record.get("trade_ids") or [], separators=(",", ":")),
+                    json.dumps(record.get("drill_ids") or [], separators=(",", ":")),
+                    int(record.get("created_at") or 0), record.get("data_source"),
+                    record.get("candle_from"), record.get("candle_to"), int(record.get("candle_count") or 0),
+                    json.dumps(record.get("evidence") or {}, separators=(",", ":"), default=str),
+                    json.dumps(record.get("proposed_params") or {}, separators=(",", ":")),
+                    record.get("confidence"), record.get("limitations"), record.get("validation_status"),
+                    record.get("challenger_id"),
+                    json.dumps(record.get("comparison") or {}, separators=(",", ":"), default=str),
+                ],
+            )
+
+    def academy_findings(self, instance_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        q = """SELECT id, instance_id, strategy_version, strategy_type, params_json, trade_ids_json,
+                      drill_ids_json, created_at, data_source, candle_from, candle_to, candle_count,
+                      evidence_json, proposed_params_json, confidence, limitations, validation_status,
+                      challenger_id, comparison_json
+               FROM academy_findings"""
+        args: List[Any] = []
+        if instance_id:
+            q += " WHERE instance_id=?"
+            args.append(instance_id)
+        q += " ORDER BY created_at DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(q, args).fetchall()
+        out = []
+        for row in rows:
+            out.append({
+                "id": row[0],
+                "instanceId": row[1],
+                "strategyVersion": row[2],
+                "strategyType": row[3],
+                "params": json.loads(row[4] or "{}"),
+                "tradeIds": json.loads(row[5] or "[]"),
+                "drillIds": json.loads(row[6] or "[]"),
+                "createdAt": row[7],
+                "dataSource": row[8],
+                "candleFrom": row[9],
+                "candleTo": row[10],
+                "candleCount": row[11],
+                "evidence": json.loads(row[12] or "{}"),
+                "proposedParams": json.loads(row[13] or "{}"),
+                "confidence": row[14],
+                "limitations": row[15],
+                "validationStatus": row[16],
+                "challengerId": row[17],
+                "comparison": json.loads(row[18] or "{}"),
+            })
+        return out
+
+    def save_academy_drill_run(self, record: Dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO academy_drill_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    record["id"], record.get("drill_id"), record.get("instance_id"),
+                    int(record.get("created_at") or 0), record.get("status"),
+                    int(record.get("score") or 0), record.get("detail"), record.get("data_source"),
+                ],
+            )
+
+    def academy_drill_runs(self, drill_id: Optional[str] = None, instance_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        q = "SELECT id, drill_id, instance_id, created_at, status, score, detail, data_source FROM academy_drill_runs"
+        where, args = [], []
+        if drill_id:
+            where.append("drill_id=?")
+            args.append(drill_id)
+        if instance_id:
+            where.append("instance_id=?")
+            args.append(instance_id)
+        if where:
+            q += " WHERE " + " AND ".join(where)
+        q += " ORDER BY created_at DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(q, args).fetchall()
+        return [
+            {
+                "id": r[0], "drillId": r[1], "instanceId": r[2], "createdAt": r[3],
+                "status": r[4], "score": r[5], "detail": r[6], "dataSource": r[7],
+            }
+            for r in rows
+        ]
 
     def import_candles_parquet(self, symbol: str, interval_min: int, in_path: str) -> int:
         import pyarrow.parquet as pq

@@ -3341,7 +3341,7 @@ def _run_drill(app: AppState, drill_id: str) -> Dict[str, Any]:
         half = kelly / 2.0
         ok = 0.0 < half <= kelly
         return {
-            "drillId": drill_id, **meta, "status": "passed" if ok else "failed", "score": 90 if ok else 0,
+            "drillId": drill_id, **meta, "status": "passed" if ok else "failed", "score": 100 if ok else 0,
             "detail": f"μ={mu:.6f}, σ²={var:.2e} → full Kelly f*={kelly:.4f}, half-Kelly={half:.4f} (real {len(candles)} bars)",
             "dataSource": source,
         }
@@ -3351,7 +3351,7 @@ def _run_drill(app: AppState, drill_id: str) -> Dict[str, Any]:
             return {"drillId": drill_id, **meta, "status": "blocked", "score": 0, "detail": "insufficient real data", "dataSource": source}
         h = hurst_dfa([c["close"] for c in candles][-512:])
         ok = 0.0 < h < 1.0
-        return {"drillId": drill_id, **meta, "status": "passed" if ok else "failed", "score": 90 if ok else 0, "detail": f"H={h:.3f} → {hurst_regime(h)} (real DFA)", "dataSource": source}
+        return {"drillId": drill_id, **meta, "status": "passed" if ok else "failed", "score": 100 if ok else 0, "detail": f"H={h:.3f} → {hurst_regime(h)} (real DFA)", "dataSource": source}
     if drill_id == "drill-03":
         candles, source = app.candle_cache("BTC/USD", app.settings.default_interval, limit=600)
         if len(candles) < 50:
@@ -3361,23 +3361,72 @@ def _run_drill(app: AppState, drill_id: str) -> Dict[str, Any]:
         fs = 1.0 / (app.settings.default_interval * 60.0)
         power = ta.bandpass_power([c["close"] for c in candles], fs=fs, low_hz=fs / 200.0, high_hz=fs / 5.0)
         ok = 0.0 <= power <= 1.0
-        return {"drillId": drill_id, **meta, "status": "passed" if ok else "failed", "score": 85 if ok else 0, "detail": f"bandpass power={power:.3f} (real FFT on close prices)", "dataSource": source}
+        return {"drillId": drill_id, **meta, "status": "passed" if ok else "failed", "score": 100 if ok else 0, "detail": f"bandpass power={power:.3f} (real FFT on close prices)", "dataSource": source}
     # drill-04
     entry, lev = 100.0, 5.0
     mmr, fee = 0.005, 0.0075
     liq = entry * (1.0 - (1.0 / lev) + mmr + fee)
     dist = (entry - liq) / entry * 100.0
     ok = dist > 10.0
-    return {"drillId": drill_id, **meta, "status": "passed" if ok else "failed", "score": 88 if ok else 0, "detail": f"Liq(5x long)={liq:.2f}, distance={dist:.1f}% (isolated margin formula)"}
+    return {
+        "drillId": drill_id, **meta, "status": "passed" if ok else "failed", "score": 100 if ok else 0,
+        "detail": f"Liq(5x long)={liq:.2f}, distance={dist:.1f}% (isolated margin formula, not a live account)",
+        "dataSource": "formula",
+    }
+
+
+def _persist_drill(app: AppState, result: Dict[str, Any], instance_id: Optional[str] = None) -> Dict[str, Any]:
+    import uuid
+
+    app.lake.save_academy_drill_run({
+        "id": "drillrun-" + uuid.uuid4().hex[:16],
+        "drill_id": result.get("drillId"),
+        "instance_id": instance_id,
+        "created_at": int(time.time()),
+        "status": result.get("status"),
+        "score": int(result.get("score") or 0),
+        "detail": result.get("detail"),
+        "data_source": result.get("dataSource"),
+    })
+    return result
+
+
+@router.get("/api/academy/drills")
+def academy_drills(request: Request):
+    app = _app(request)
+    out = []
+    for did, meta in _DRILLS.items():
+        result = _persist_drill(app, _run_drill(app, did))
+        out.append({
+            "id": did,
+            "name": meta["name"],
+            "level": meta["level"],
+            "score": result.get("score", 0),
+            "status": result.get("status", "blocked"),
+            "detail": result.get("detail", ""),
+            "dataSource": result.get("dataSource"),
+        })
+    return out
 
 
 @router.get("/api/academy/strategies")
 def academy_list(request: Request):
     app = _app(request)
     out = []
-    for did, meta in _DRILLS.items():
-        r = _run_drill(app, did)
-        out.append({"id": did, "name": meta["name"], "level": meta["level"], "score": r.get("score", 0), "status": r.get("status", "blocked"), "author": meta["author"], "careerGrade": meta["careerGrade"], "detail": r.get("detail", "")})
+    for row in app.lake.list_instances(include_stopped=True):
+        findings = app.lake.academy_findings(instance_id=row["id"], limit=1)
+        latest = findings[0] if findings else None
+        out.append({
+            "id": row["id"],
+            "name": row.get("name"),
+            "strategyType": row.get("strategy_type"),
+            "status": row.get("status"),
+            "mode": row.get("mode"),
+            "symbol": row.get("symbol"),
+            "params": row.get("params") or {},
+            "lifecycle_status": (latest or {}).get("validationStatus") or "not_run",
+            "latestFindingId": (latest or {}).get("id"),
+        })
     return out
 
 
@@ -3385,28 +3434,96 @@ def academy_list(request: Request):
 async def academy_run(request: Request):
     app = _app(request)
     body = await request.json()
-    did = body.get("drillId") or "drill-01"
+    if not isinstance(body, dict) or not body.get("drillId"):
+        raise HTTPException(status_code=422, detail="drillId is required")
+    did = body.get("drillId")
     if did not in _DRILLS:
         raise HTTPException(status_code=404, detail=f"unknown drill {did}")
-    return _run_drill(app, did)
+    instance_id = body.get("strategyId") or body.get("instanceId")
+    if instance_id and not app.lake.get_instance(instance_id):
+        raise HTTPException(status_code=404, detail=f"unknown contestant {instance_id}")
+    return _persist_drill(app, _run_drill(app, did), instance_id=instance_id)
 
 
-@router.get("/api/academy/strategies/{drill_id}/career")
-def academy_career(request: Request, drill_id: str):
+@router.get("/api/academy/strategies/{contestant_id}/career")
+def academy_career(request: Request, contestant_id: str):
     app = _app(request)
-    if drill_id not in _DRILLS:
-        raise HTTPException(status_code=404, detail=f"unknown drill {drill_id}")
-    r = _run_drill(app, drill_id)
-    score = r.get("score", 0)
-    grade = "Quant Fellow" if score < 60 else "Junior Quant" if score < 80 else "Senior Quant" if score < 95 else "Principal Quant"
+    if contestant_id in _DRILLS:
+        runs = app.lake.academy_drill_runs(drill_id=contestant_id, limit=50)
+        return {
+            "drillId": contestant_id,
+            "name": _DRILLS[contestant_id]["name"],
+            "career_entries": [
+                {
+                    "action": run["status"],
+                    "timestamp": run["createdAt"],
+                    "details": run["detail"],
+                    "score": run["score"],
+                    "dataSource": run["dataSource"],
+                }
+                for run in runs
+            ],
+            "note": "career entries are persisted drill runs",
+        }
+    row = app.lake.get_instance(contestant_id)
+    if not row:
+        raise HTTPException(status_code=404, detail=f"unknown contestant {contestant_id}")
+    findings = app.lake.academy_findings(instance_id=contestant_id, limit=50)
     return {
-        "drillId": drill_id,
-        "name": _DRILLS[drill_id]["name"],
-        "latestScore": score,
-        "careerGrade": grade,
-        "history": [{"timestamp": datetime.now(timezone.utc).isoformat(), "score": score, "status": r.get("status"), "detail": r.get("detail", "")}],
-        "note": "career is derived from live drill recomputation on real data — no stored fake history",
+        "instanceId": contestant_id,
+        "name": row.get("name"),
+        "career_entries": [
+            {
+                "action": finding["validationStatus"],
+                "timestamp": finding["createdAt"],
+                "details": finding.get("limitations") or (finding.get("evidence") or {}).get("finding") or finding["validationStatus"],
+                "findingId": finding["id"],
+                "strategyVersion": finding["strategyVersion"],
+                "challengerId": finding.get("challengerId"),
+                "dataSource": finding.get("dataSource"),
+            }
+            for finding in findings
+        ],
+        "note": "career entries are persisted academy findings for this contestant",
     }
+
+
+@router.get("/api/academy/findings")
+def academy_findings(request: Request, instanceId: Optional[str] = None, limit: int = 50):
+    app = _app(request)
+    return {"findings": app.lake.academy_findings(instance_id=instanceId, limit=min(max(1, int(limit)), 200))}
+
+
+@router.get("/api/academy/learning/status")
+def academy_learning_status(request: Request):
+    app = _app(request)
+    learner = app.academy_learner
+    findings = app.lake.academy_findings(limit=20)
+    return {
+        "running": learner.running,
+        "lastPass": learner.last_pass,
+        "findings": findings,
+        "mode": app.settings.execution_mode,
+    }
+
+
+@router.post("/api/academy/learning/run")
+async def academy_learning_run(request: Request):
+    app = _app(request)
+    if app.settings.execution_mode != "paper":
+        raise HTTPException(status_code=423, detail="academy learning runs only in paper mode")
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    instance_id = body.get("instanceId") if isinstance(body, dict) else None
+    if instance_id and not app.lake.get_instance(instance_id):
+        raise HTTPException(status_code=404, detail=f"unknown contestant {instance_id}")
+    if app.academy_learner.running:
+        raise HTTPException(status_code=409, detail="learning pass already running")
+    result = await asyncio.to_thread(app.academy_learner.run_pass, instance_id)
+    return result
 
 
 # -------------------------------------------------------------------- ai copilot
@@ -3630,6 +3747,7 @@ async def postmortem(request: Request, instanceId: Optional[str] = None):
             "winRate": 0.0,
             "worstTrades": [],
             "trades": [],
+            "finding": "no actionable finding",
             "method": "M8 trade autopsy aggregation (real ledger data)",
         }
     zones: Dict[str, int] = {}
@@ -3665,6 +3783,12 @@ async def postmortem(request: Request, instanceId: Optional[str] = None):
         "winRate": round(100.0 * len(wins) / len(trades), 1),
         "worstTrades": sorted(trades, key=lambda t: t["net_pnl"])[:5],
         "trades": scatter_rows,
+        "finding": (
+            "no actionable finding"
+            if len(trades) < 5
+            else "ledger autopsy recorded; parameter changes come only from the walk-forward learning pass"
+        ),
+        "tradeIds": [t["id"] for t in trades],
         "method": "M8 trade autopsy aggregation (real ledger data)",
     }
 

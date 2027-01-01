@@ -14,6 +14,7 @@ from app.execution.trading_engine import TradingEngine
 from app.kraken.ws_service import KrakenWebSocketService
 from app.logbus import LogBus
 from app.storage.lake import DataLake
+from app.academy.learning import AcademyLearner
 from app.propfirm.watchdog import PropFirmWatchdog
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -49,6 +50,7 @@ class AppState:
         self.engine: TradingEngine = TradingEngine(self.settings, self.lake, self.bus)
         self.engine.set_ws_service(self.ws)
         self.propfirm_watchdog = PropFirmWatchdog(self.lake, self.engine, self.bus, self.market_tickers)
+        self.academy_learner = AcademyLearner(self)
         self.webauthn: WebAuthnEngine = WebAuthnEngine(
             rp_id=self.settings.rp_id,
             rp_name="Projekt:Alpha",
@@ -65,6 +67,7 @@ class AppState:
             self._ws_started = True
         self.engine.load()
         self.propfirm_watchdog.start()
+        self.academy_learner.start()
         self.bus.emit("info", "Bootstrap", "backend ready")
 
     def candle_cache(self, symbol: str, interval_min: int, limit: int = 500) -> tuple[list, str]:

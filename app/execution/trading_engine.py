@@ -20,6 +20,7 @@ reports 'waiting_for_market_data' — it never invents prices.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import threading
@@ -49,6 +50,11 @@ from app.strategies.cross_book_kraken_spot_pro_paper import STRATEGY_NAME, Cross
 from app.strategies.registry import get_strategy
 
 logger = logging.getLogger("app.execution.engine")
+
+
+def _strategy_version(instance_id: str, params: Dict[str, Any]) -> str:
+    payload = json.dumps({"id": instance_id, "params": params or {}}, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 MARKET_TYPES = {"SPOT", "PERP"}
 
@@ -792,6 +798,7 @@ class TradingEngine:
             "exit_reason": reason,
             "r_multiple": r_multiple,
             "zone": zone,
+            "strategy_version": _strategy_version(iid, rt.params),
         }
         self.lake.add_trade(trade)
         rt.churn.record_trade_close(iid, time.time() - pos["entry_epoch"], net)
