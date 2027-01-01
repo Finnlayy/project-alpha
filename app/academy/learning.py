@@ -33,6 +33,18 @@ def strategy_version(instance_id: str, params: Dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
+def execution_market(row: Dict[str, Any], params: Dict[str, Any]) -> str:
+    """Same precedence as InstanceRuntime: snake_case, then camelCase, then SPOT."""
+    raw = params.get("market_type") or params.get("marketType") or row.get("market_type") or ""
+    return "PERP" if str(raw).upper() == "PERP" else "SPOT"
+
+
+def normalized_params(strategy_type: Optional[str], params: Dict[str, Any]) -> Dict[str, Any]:
+    if strategy_type in REGISTRY:
+        return get_strategy(strategy_type).clamp_genes(dict(params or {}))
+    return dict(params or {})
+
+
 def _candle_time(row: Dict[str, Any]) -> Optional[int]:
     raw = row.get("time", row.get("ts"))
     try:
@@ -183,7 +195,7 @@ class AcademyLearner:
     def _learn_one(self, row: Dict[str, Any], candles: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         instance_id = row["id"]
         params = dict(row.get("params") or {})
-        version = strategy_version(instance_id, params)
+        version = strategy_version(instance_id, normalized_params(row.get("strategy_type"), params))
         trades = self.state.lake.trades_for(instance_id=instance_id, mode="paper", limit=10_000)
         evidence = _trade_evidence(trades)
         base = {
@@ -252,7 +264,7 @@ class AcademyLearner:
             return self._store(base)
         search = loaded[:-holdout_n]
         holdout = loaded[-holdout_n:]
-        market = "PERP" if str(params.get("marketType") or row.get("market_type") or "").upper() == "PERP" else "SPOT"
+        market = execution_market(row, params)
         config = BacktestConfig(
             initial_balance_usd=float(row.get("initial_balance") or self.state.settings.base_budget_usd or 100.0),
             bar_minutes=int(row["interval_min"]),
@@ -322,12 +334,17 @@ class AcademyLearner:
             base["evidence"]["finding"] = "challenger failed WFO/DSR gate"
             return self._store(base)
 
+        challenger_params = dict(proposed)
+        if market == "PERP":
+            challenger_params["marketType"] = "PERP"
+            if "market_type" in params:
+                challenger_params["market_type"] = "PERP"
         challenger = self.state.engine.start_instance(
             strategy_type=strategy_type,
             name=f"Challenger {row.get('name') or instance_id}",
             symbol=row["symbol"],
             interval_min=int(row["interval_min"]),
-            params=proposed,
+            params=challenger_params,
             mode="paper",
             genome_source=f"{CHALLENGER_PREFIX}{base['id']}",
             initial_balance=float(row.get("initial_balance") or self.state.settings.base_budget_usd),
